@@ -1,0 +1,53 @@
+# MEMORY — Enterprise AI Company Operating & Memory Platform (V1)
+
+Built with **FastAPI**, **CrewAI**, **Qdrant** (free embedded vector database), **SQLAlchemy**, and **React + TypeScript + Tailwind CSS**.
+
+## Core Capabilities Implemented
+1. **5 Specialized CrewAI AI Managers + Single-Box Router** (`app/services/crew_agents.py`):
+   - **Operations / Executive Manager** — Tasks, follow-ups, meetings, standups, weekly reports.
+   - **HR Manager** — Employee documents, onboarding/offboarding, leave, payroll workflows.
+   - **Documentation Manager** — SOPs, templates, drafting, versioning, review reminders.
+   - **Technology Manager** — Architecture records (ADRs), API/backend docs, releases.
+   - **Legal / Compliance Manager** — Contracts, NDAs, renewals, compliance alerts.
+   - **Single Search Box**: One unified input box (`POST /api/v1/ai/query`) routes intent to the right CrewAI manager(s), executes RBAC-checked actions, and returns grounded Qdrant citations.
+2. **Corporate Hierarchy Login & Security** (`app/core/security.py`):
+   - 5-tier RBAC hierarchy: `executive` (L5) > `hr_admin` (L4) > `dept_manager` (L3) > `team_lead` (L2) > `employee` (L2 scoped).
+   - Bcrypt password hashing, HS256 JWT auth, HTTP security headers, sliding-window rate limiting, immutable `AuditLog`, and **Qdrant clearance-level filtering** (`clearance_required <= user.clearance_level`) to prevent cross-tier data leakage.
+3. **Meeting & Call Notes + Document Vault**:
+   - Upload PDF, DOCX, TXT, MD, CSV, VTT/SRT files.
+   - Capture live meeting notes & transcripts, automatically extracting **Summary**, **Decisions**, and **Action Items** -> auto-created **Tasks** + Qdrant vector indexing.
+4. **Scalable V2 Integrations Hub** (`app/services/integrations/`):
+   - Modular `IntegrationAdapter` interface & webhook endpoints (`/api/v1/integrations/webhooks/{provider}`) ready for **Microsoft Meet/Teams**, **Google Meet**, **Slack**, **Gmail**, **Google Drive**, and **GitHub**.
+
+---
+
+## Quick Start
+
+### 1. Backend (FastAPI + CrewAI + Qdrant)
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
+```
+*(Optional)* Copy `backend/.env.example` to `backend/.env` and add `OPENAI_API_KEY` or `GEMINI_API_KEY` to switch from `crewai-local-rag` synthesis to live LLM `Crew.kickoff()`. Without any API key, MEMORY works 100% locally and free out-of-the-box!
+
+### 2. Frontend (React + Vite + Tailwind)
+```powershell
+cd frontend
+npm run dev
+```
+Open `http://localhost:5173`.
+
+### Demo Corporate Hierarchy Accounts (Password: `Memory@2026!`)
+| Role | Clearance | Email |
+| :--- | :--- | :--- |
+| Executive / CEO | L5 | `ceo@memory.ai` |
+| HR & Compliance Officer | L4 | `hr@memory.ai` |
+| Engineering Manager | L3 | `tech.manager@memory.ai` |
+| Platform Team Lead | L2 | `lead@memory.ai` |
+| Software Engineer | L2 (Scoped) | `employee@memory.ai` |
+
+### 3. Run Automated Tests
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pytest -v
+```
