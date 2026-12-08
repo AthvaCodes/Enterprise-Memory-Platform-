@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,6 +23,7 @@ os.environ["OPENAI_API_KEY"] = ""
 os.environ["GEMINI_API_KEY"] = ""
 
 from app.main import app  # noqa: E402
+from app.services import rag_service  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -408,3 +411,33 @@ def test_ai_create_task_and_schedule_meeting_persist_to_workspace_lists(client: 
     assert meeting_response.status_code == 200, meeting_response.text
     assert any(action["type"] == "meeting_scheduled" for action in meeting_response.json()["actions_taken"])
     assert any(meeting["title"] == "Operations Sync Meeting" for meeting in client.get("/api/v1/meetings", headers=headers).json())
+
+
+def test_qdrant_remote_credentials_are_trimmed(monkeypatch):
+    captured = {}
+
+    class FakeQdrantClient:
+        def __init__(self, *, url, api_key):
+            captured.update(url=url, api_key=api_key)
+
+        def get_collections(self):
+            return SimpleNamespace(collections=[SimpleNamespace(name="company_memory")])
+
+        def create_payload_index(self, **kwargs):
+            return None
+
+    monkeypatch.setattr(rag_service, "QdrantClient", FakeQdrantClient)
+    service = rag_service.QdrantRAGService.__new__(rag_service.QdrantRAGService)
+    service.settings = SimpleNamespace(
+        QDRANT_MODE=" remote\n",
+        QDRANT_URL="https://cluster.example.qdrant.io\n",
+        QDRANT_API_KEY="test-key\n",
+        QDRANT_COLLECTION="company_memory",
+        VECTOR_DIM=384,
+    )
+    service._lock = threading.Lock()
+    service._client = None
+
+    service._ensure_client()
+
+    assert captured == {"url": "https://cluster.example.qdrant.io", "api_key": "test-key"}

@@ -92,10 +92,10 @@ class QdrantRAGService:
             if self._client is not None:
                 return self._client
 
-            if self.settings.QDRANT_MODE == "remote" and self.settings.QDRANT_URL:
+            if self.settings.QDRANT_MODE.strip().lower() == "remote" and self.settings.QDRANT_URL.strip():
                 self._client = QdrantClient(
-                    url=self.settings.QDRANT_URL,
-                    api_key=self.settings.QDRANT_API_KEY or None,
+                    url=self.settings.QDRANT_URL.strip(),
+                    api_key=self.settings.QDRANT_API_KEY.strip() or None,
                 )
             elif self.settings.QDRANT_MODE == "memory":
                 self._client = QdrantClient(":memory:")
@@ -113,7 +113,7 @@ class QdrantRAGService:
                 )
             # Qdrant Cloud requires payload indexes for fields used in filtered
             # deletes and searches. Ensure them for both new and existing collections.
-            if self.settings.QDRANT_MODE == "remote":
+            if self.settings.QDRANT_MODE.strip().lower() == "remote":
                 for field_name, field_schema in (
                     ("source_type", qmodels.PayloadSchemaType.KEYWORD),
                     ("source_id", qmodels.PayloadSchemaType.KEYWORD),
