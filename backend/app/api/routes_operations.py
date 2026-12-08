@@ -12,14 +12,18 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import (
     ROLE_CAPABILITIES,
+    can_access_meeting,
+    can_access_task,
+    can_manage_task,
     can_access_document,
     get_current_user,
     record_audit_log,
 )
-from app.models.db_models import Document, Meeting, Task, TaskComment, User
+from app.models.db_models import AuditLog, Department, Document, Meeting, Task, TaskComment, User
 from app.schemas.api_schemas import (
     MeetingCreate,
     MeetingNotesCaptureRequest,
+    MeetingUpdate,
     TaskCommentCreate,
     TaskCreate,
     TaskUpdate,
@@ -79,6 +83,36 @@ def _meeting_to_dict(m: Meeting, users_by_id: dict) -> dict:
     }
 
 
+def _validated_dependencies(db: Session, user: User, dependency_ids: List[int], task_id: Optional[int] = None) -> List[int]:
+    ids = list(dict.fromkeys(dependency_ids))
+    if task_id is not None and task_id in ids:
+        raise HTTPException(status_code=400, detail="A task cannot depend on itself.")
+    dependencies = db.query(Task).filter(Task.id.in_(ids)).all() if ids else []
+    if len(dependencies) != len(ids):
+        raise HTTPException(status_code=400, detail="One or more task dependencies do not exist.")
+    if any(not can_access_task(user, dependency) for dependency in dependencies):
+        raise HTTPException(status_code=403, detail="You cannot use an inaccessible task as a dependency.")
+    if task_id is not None:
+        pending = list(ids)
+        visited = set()
+        while pending:
+            dependency_id = pending.pop()
+            if dependency_id == task_id:
+                raise HTTPException(status_code=400, detail="Task dependencies cannot contain a cycle.")
+            if dependency_id in visited:
+                continue
+            visited.add(dependency_id)
+            dependency = next((item for item in dependencies if item.id == dependency_id), None)
+            if dependency is None:
+                dependency = db.query(Task).filter(Task.id == dependency_id).first()
+            if dependency:
+                try:
+                    pending.extend(json.loads(dependency.dependencies_json or "[]"))
+                except (TypeError, ValueError):
+                    continue
+    return ids
+
+
 @router.get("/operations/daily")
 def get_daily_operations(
     current_user: User = Depends(get_current_user),
@@ -88,7 +122,7 @@ def get_daily_operations(
     now = datetime.now(timezone.utc)
     users_by_id = {u.id: u for u in db.query(User).all()}
 
-    tasks = db.query(Task).order_by(Task.due_date.asc().nullslast()).all()
+    tasks = [t for t in db.query(Task).order_by(Task.due_date.asc().nullslast()).all() if can_access_task(current_user, t)]
     pending_tasks = [_task_to_dict(t, users_by_id) for t in tasks if t.status != "done"]
     overdue_tasks = [
         _task_to_dict(t, users_by_id)
@@ -96,8 +130,10 @@ def get_daily_operations(
         if t.status != "done" and t.due_date and t.due_date.replace(tzinfo=timezone.utc) < now
     ]
     blocked_tasks = [_task_to_dict(t, users_by_id) for t in tasks if t.status == "blocked"]
+    due_soon = [t for t in tasks if t.status != "done" and t.due_date and now <= t.due_date.replace(tzinfo=timezone.utc) <= now + timedelta(hours=24)]
 
-    meetings = db.query(Meeting).order_by(Meeting.scheduled_at.desc()).limit(8).all()
+    meetings = [m for m in db.query(Meeting).order_by(Meeting.scheduled_at.desc()).all() if can_access_meeting(current_user, m)][:8]
+    upcoming_soon = [m for m in meetings if m.status == "scheduled" and now <= m.scheduled_at.replace(tzinfo=timezone.utc) <= now + timedelta(hours=24)]
     all_docs = db.query(Document).all()
     accessible_docs = [d for d in all_docs if can_access_document(current_user, d)]
     attention_docs = [
@@ -129,6 +165,10 @@ def get_daily_operations(
                 "message": f"{len(blocked_tasks)} blocked task(s) detected across active sprints.",
             }
         )
+    if due_soon:
+        alerts.append({"severity": "warning", "manager": "operations", "message": f"{len(due_soon)} task(s) are due within 24 hours."})
+    if upcoming_soon:
+        alerts.append({"severity": "info", "manager": "operations", "message": f"{len(upcoming_soon)} meeting(s) are scheduled within 24 hours."})
     if attention_docs:
         alerts.append(
             {
@@ -167,7 +207,7 @@ def list_tasks(
         q = q.filter(Task.status == status)
     if domain:
         q = q.filter(Task.manager_domain == domain)
-    tasks = q.order_by(Task.created_at.desc()).all()
+    tasks = [t for t in q.order_by(Task.created_at.desc()).all() if can_access_task(current_user, t)]
     users_by_id = {u.id: u for u in db.query(User).all()}
     return [_task_to_dict(t, users_by_id) for t in tasks]
 
@@ -178,10 +218,28 @@ def create_task(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if payload.status not in {"todo", "in_progress", "blocked", "done"}:
+        raise HTTPException(status_code=400, detail="Invalid task status.")
+    if payload.priority not in {"low", "medium", "high", "urgent"}:
+        raise HTTPException(status_code=400, detail="Invalid task priority.")
     caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
     owner_id = payload.owner_id or current_user.id
     if owner_id != current_user.id and not caps.get("can_assign_others", False):
         raise HTTPException(status_code=403, detail="Your role can only create tasks assigned to yourself.")
+
+    if payload.manager_domain not in caps.get("allowed_managers", []):
+        raise HTTPException(status_code=403, detail="Your role cannot create tasks for this manager domain.")
+    owner = db.query(User).filter(User.id == owner_id, User.is_active.is_(True)).first()
+    if not owner:
+        raise HTTPException(status_code=400, detail="Task owner was not found or is inactive.")
+    department_id = payload.department_id or current_user.department_id
+    if department_id is not None and not db.query(Department).filter(Department.id == department_id).first():
+        raise HTTPException(status_code=400, detail="Department not found.")
+    if current_user.role != "executive" and department_id != current_user.department_id:
+        raise HTTPException(status_code=403, detail="You can only create tasks in your department.")
+    if owner_id != current_user.id and current_user.role != "executive" and owner.department_id != department_id:
+        raise HTTPException(status_code=403, detail="You can only assign tasks within your department.")
+    dependencies = _validated_dependencies(db, current_user, payload.dependencies)
 
     task = Task(
         title=payload.title.strip(),
@@ -191,11 +249,11 @@ def create_task(
         due_date=payload.due_date,
         is_recurring=payload.is_recurring,
         recurrence_rule=payload.recurrence_rule,
-        dependencies_json=json.dumps(payload.dependencies),
+        dependencies_json=json.dumps(dependencies),
         manager_domain=payload.manager_domain,
         owner_id=owner_id,
         created_by_id=current_user.id,
-        department_id=payload.department_id or current_user.department_id,
+        department_id=department_id,
     )
     db.add(task)
     db.commit()
@@ -209,6 +267,7 @@ def create_task(
         manager_domain=task.manager_domain,
         sensitivity="internal",
         department_id=task.department_id,
+        extra_metadata={"owner_id": task.owner_id, "created_by_id": task.created_by_id},
     )
     record_audit_log(
         db,
@@ -234,12 +293,51 @@ def update_task(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
+    if not can_manage_task(current_user, task):
+        raise HTTPException(status_code=403, detail="You cannot modify this task.")
+    if payload.status is not None and payload.status not in {"todo", "in_progress", "blocked", "done"}:
+        raise HTTPException(status_code=400, detail="Invalid task status.")
+    if payload.priority is not None and payload.priority not in {"low", "medium", "high", "urgent"}:
+        raise HTTPException(status_code=400, detail="Invalid task priority.")
+    if payload.dependencies is not None:
+        dependencies = _validated_dependencies(db, current_user, payload.dependencies, task.id)
+    else:
+        dependencies = None
+    if payload.status == "done":
+        dependency_ids = dependencies if dependencies is not None else json.loads(task.dependencies_json or "[]")
+        incomplete = db.query(Task).filter(Task.id.in_(dependency_ids), Task.status != "done").count() if dependency_ids else 0
+        if incomplete:
+            raise HTTPException(status_code=409, detail="Complete this task's dependencies before marking it done.")
+
+    previous = {"status": task.status, "priority": task.priority, "owner_id": task.owner_id, "due_date": task.due_date.isoformat() if task.due_date else None}
+    if payload.owner_id is not None and payload.owner_id != task.owner_id:
+        caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
+        if not caps.get("can_assign_others"):
+            raise HTTPException(status_code=403, detail="Your role cannot reassign tasks.")
+        owner = db.query(User).filter(User.id == payload.owner_id, User.is_active.is_(True)).first()
+        if not owner:
+            raise HTTPException(status_code=400, detail="Task owner was not found or is inactive.")
+        if current_user.role != "executive" and owner.department_id != task.department_id:
+            raise HTTPException(status_code=403, detail="You can only assign tasks within your department.")
+
     for field in ("title", "description", "status", "priority", "due_date", "owner_id", "is_recurring", "recurrence_rule"):
         val = getattr(payload, field)
         if val is not None:
             setattr(task, field, val)
+    if dependencies is not None:
+        task.dependencies_json = json.dumps(dependencies)
     db.commit()
     db.refresh(task)
+
+    record_audit_log(
+        db,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        action="task_updated",
+        resource_type="task",
+        resource_id=str(task.id),
+        details={"before": previous, "after": {"status": task.status, "priority": task.priority, "owner_id": task.owner_id, "due_date": task.due_date.isoformat() if task.due_date else None}},
+    )
 
     get_rag_service().upsert_memory_item(
         source_id=str(task.id),
@@ -249,6 +347,7 @@ def update_task(
         manager_domain=task.manager_domain,
         sensitivity="internal",
         department_id=task.department_id,
+        extra_metadata={"owner_id": task.owner_id, "created_by_id": task.created_by_id},
     )
     users_by_id = {u.id: u for u in db.query(User).all()}
     return _task_to_dict(task, users_by_id)
@@ -264,10 +363,22 @@ def add_task_comment(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    if not can_access_task(current_user, task):
+        raise HTTPException(status_code=403, detail="You cannot access comments for this task.")
+    if not can_manage_task(current_user, task):
+        raise HTTPException(status_code=403, detail="You cannot comment on this task.")
     comment = TaskComment(task_id=task.id, author_id=current_user.id, content=payload.content.strip())
     db.add(comment)
     db.commit()
     db.refresh(comment)
+    record_audit_log(
+        db,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        action="task_comment_added",
+        resource_type="task",
+        resource_id=str(task.id),
+    )
     return {
         "id": comment.id,
         "task_id": comment.task_id,
@@ -279,6 +390,11 @@ def add_task_comment(
 
 @router.get("/tasks/{task_id}/comments")
 def list_task_comments(task_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if not can_access_task(current_user, task):
+        raise HTTPException(status_code=403, detail="You cannot access comments for this task.")
     comments = db.query(TaskComment).filter(TaskComment.task_id == task_id).order_by(TaskComment.created_at.asc()).all()
     users_by_id = {u.id: u for u in db.query(User).all()}
     return [
@@ -293,9 +409,22 @@ def list_task_comments(task_id: int, current_user: User = Depends(get_current_us
     ]
 
 
+@router.get("/tasks/{task_id}/history")
+def list_task_history(task_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if not can_access_task(current_user, task):
+        raise HTTPException(status_code=403, detail="You cannot access history for this task.")
+    events = db.query(AuditLog).filter(
+        AuditLog.resource_type == "task", AuditLog.resource_id == str(task_id)
+    ).order_by(AuditLog.created_at.asc()).all()
+    return [{"action": event.action, "user_email": event.user_email, "details": json.loads(event.details_json or "{}"), "created_at": event.created_at.isoformat()} for event in events]
+
+
 @router.get("/meetings")
 def list_meetings(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    meetings = db.query(Meeting).order_by(Meeting.scheduled_at.desc()).all()
+    meetings = [m for m in db.query(Meeting).order_by(Meeting.scheduled_at.desc()).all() if can_access_meeting(current_user, m)]
     users_by_id = {u.id: u for u in db.query(User).all()}
     return [_meeting_to_dict(m, users_by_id) for m in meetings]
 
@@ -309,6 +438,22 @@ def create_meeting(
     caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
     if not caps.get("can_schedule_meetings", False):
         raise HTTPException(status_code=403, detail="Scheduling meetings requires Team Lead clearance or higher.")
+    if current_user.role != "executive" and payload.department_id not in {None, current_user.department_id}:
+        raise HTTPException(status_code=403, detail="You can only schedule meetings in your department.")
+    if payload.duration_minutes < 1 or payload.duration_minutes > 600:
+        raise HTTPException(status_code=400, detail="Meeting duration must be between 1 and 600 minutes.")
+    if payload.department_id is not None and not db.query(Department).filter(Department.id == payload.department_id).first():
+        raise HTTPException(status_code=400, detail="Department not found.")
+    participants = payload.participants or [current_user.full_name]
+    if current_user.role != "executive":
+        allowed_names = {
+            name for (name,) in db.query(User.full_name).filter(
+                User.is_active.is_(True), User.department_id == current_user.department_id
+            ).all()
+        }
+        invalid_names = [name for name in participants if name not in allowed_names]
+        if invalid_names:
+            raise HTTPException(status_code=403, detail="Meeting participants must be active members of your department.")
 
     meeting = Meeting(
         title=payload.title.strip(),
@@ -320,7 +465,7 @@ def create_meeting(
         status="scheduled",
         platform=payload.platform,
         external_meeting_url=payload.external_meeting_url,
-        participants_json=json.dumps(payload.participants or [current_user.full_name]),
+        participants_json=json.dumps(participants),
         organizer_id=current_user.id,
         department_id=payload.department_id or current_user.department_id,
     )
@@ -336,6 +481,7 @@ def create_meeting(
         manager_domain="operations",
         sensitivity="internal",
         department_id=meeting.department_id,
+        extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
     )
     record_audit_log(
         db,
@@ -345,6 +491,55 @@ def create_meeting(
         resource_type="meeting",
         resource_id=str(meeting.id),
         details={"title": meeting.title, "platform": meeting.platform},
+    )
+    users_by_id = {u.id: u for u in db.query(User).all()}
+    return _meeting_to_dict(meeting, users_by_id)
+
+
+@router.patch("/meetings/{meeting_id}")
+def update_meeting(
+    meeting_id: int,
+    payload: MeetingUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if not can_access_meeting(current_user, meeting):
+        raise HTTPException(status_code=403, detail="You cannot access this meeting.")
+    caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
+    if not caps.get("can_schedule_meetings", False):
+        raise HTTPException(status_code=403, detail="Your role cannot manage meetings.")
+    if payload.duration_minutes is not None and not 1 <= payload.duration_minutes <= 600:
+        raise HTTPException(status_code=400, detail="Meeting duration must be between 1 and 600 minutes.")
+    if payload.status is not None and payload.status not in {"scheduled", "cancelled"}:
+        raise HTTPException(status_code=400, detail="Meeting status must be scheduled or cancelled.")
+
+    for field in ("title", "agenda", "scheduled_at", "duration_minutes", "is_recurring", "recurrence_rule", "status"):
+        value = getattr(payload, field)
+        if value is not None:
+            setattr(meeting, field, value)
+    db.commit()
+    db.refresh(meeting)
+    get_rag_service().upsert_memory_item(
+        source_id=str(meeting.id),
+        source_type="meeting",
+        title=meeting.title,
+        text=f"{meeting.agenda}\n{meeting.summary}\n{meeting.raw_notes}\n{meeting.transcript}",
+        manager_domain="operations",
+        sensitivity="internal",
+        department_id=meeting.department_id,
+        extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
+    )
+    record_audit_log(
+        db,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        action="meeting_updated",
+        resource_type="meeting",
+        resource_id=str(meeting.id),
+        details={"status": meeting.status},
     )
     users_by_id = {u.id: u for u in db.query(User).all()}
     return _meeting_to_dict(meeting, users_by_id)
@@ -361,6 +556,8 @@ def capture_meeting_notes(
     meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
     if not meeting:
         raise HTTPException(status_code=404, detail="Meeting not found")
+    if not can_access_meeting(current_user, meeting):
+        raise HTTPException(status_code=403, detail="You cannot access this meeting.")
 
     extracted = process_meeting_notes(
         title=meeting.title,
@@ -379,12 +576,17 @@ def capture_meeting_notes(
     rag = get_rag_service()
     if payload.auto_create_tasks and extracted["action_items"]:
         users = db.query(User).all()
+        allowed_domains = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"]).get("allowed_managers", [])
         for item in extracted["action_items"]:
+            if item["manager_domain"] not in allowed_domains:
+                continue
             assignee_id = current_user.id
-            if item.get("suggested_assignee"):
+            if item.get("suggested_assignee") and ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"]).get("can_assign_others", False):
                 match_name = item["suggested_assignee"].lower()
                 for u in users:
-                    if match_name in u.full_name.lower():
+                    if match_name in u.full_name.lower() and (
+                        current_user.role == "executive" or u.department_id == meeting.department_id
+                    ):
                         assignee_id = u.id
                         break
             due_dt = datetime.fromisoformat(item["due_date"]) if item.get("due_date") else None
@@ -411,6 +613,7 @@ def capture_meeting_notes(
                 manager_domain=t.manager_domain,
                 sensitivity="internal",
                 department_id=t.department_id,
+                extra_metadata={"owner_id": t.owner_id, "created_by_id": t.created_by_id},
             )
             created_tasks.append({"id": t.id, "title": t.title, "priority": t.priority})
 
@@ -428,6 +631,7 @@ def capture_meeting_notes(
         manager_domain="operations",
         sensitivity="internal",
         department_id=meeting.department_id,
+        extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
     )
     record_audit_log(
         db,
@@ -454,8 +658,16 @@ async def upload_meeting_transcript(
     db: Session = Depends(get_db),
 ):
     """Upload a call transcript (.txt, .vtt, .srt, .md, .docx, .pdf) directly to a meeting."""
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if not can_access_meeting(current_user, meeting):
+        raise HTTPException(status_code=403, detail="You cannot access this meeting.")
     raw = await file.read()
-    text, _ = extract_text_from_bytes(file.filename or "transcript.txt", raw)
+    try:
+        text, _ = extract_text_from_bytes(file.filename or "transcript.txt", raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return capture_meeting_notes(
         meeting_id=meeting_id,
         payload=MeetingNotesCaptureRequest(raw_notes="", transcript=text, auto_create_tasks=auto_create_tasks),

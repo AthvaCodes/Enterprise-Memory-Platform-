@@ -27,6 +27,8 @@ export const DocumentsView: React.FC<{
   const [sensitivity, setSensitivity] = useState('internal');
   const [file, setFile] = useState<File | null>(null);
   const [previewDoc, setPreviewDoc] = useState<DocumentItem | null>(null);
+  const [previewVersions, setPreviewVersions] = useState<any[]>([]);
+  const [parentDocId, setParentDocId] = useState<number | null>(null);
   const [draftPrompt, setDraftPrompt] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -43,10 +45,12 @@ export const DocumentsView: React.FC<{
       fd.append('category', category);
       fd.append('manager_domain', domain);
       fd.append('sensitivity', sensitivity);
+      if (parentDocId) fd.append('parent_doc_id', String(parentDocId));
       const res = await api.uploadDocument(fd);
       setTitle('');
       setFile(null);
-      setStatusMsg(`Saved '${res.title}' to Company Memory.`);
+      setParentDocId(null);
+      setStatusMsg(`Saved '${res.title}' (v${res.version}) to Company Memory.`);
       await onRefresh();
     } catch (e: any) {
       setErr(e.message);
@@ -57,22 +61,43 @@ export const DocumentsView: React.FC<{
     e.preventDefault();
     if (!draftPrompt.trim()) return;
     setErr(null);
-    const res = await api.draftDocument({
-      title: title || 'AI Drafted Policy',
-      prompt: draftPrompt,
-      category,
-      manager_domain: domain,
-      sensitivity,
-    });
-    setDraftPrompt('');
-    setPreviewDoc(res);
-    setStatusMsg(`Created '${res.title}' in Company Memory.`);
-    await onRefresh();
+    setStatusMsg(null);
+    try {
+      const res = await api.draftDocument({
+        title: title || 'New Company Document',
+        prompt: draftPrompt,
+        category,
+        manager_domain: domain,
+        sensitivity,
+      });
+      setDraftPrompt('');
+      setPreviewDoc(res);
+      setStatusMsg(res.generation_mode === 'local-outline'
+        ? `Saved a context-backed outline for '${res.title}'. Configure an LLM provider for generated prose.`
+        : `Created '${res.title}' using ${res.generation_mode}.`);
+      await onRefresh();
+    } catch (e: any) {
+      setErr(e.message);
+    }
   };
 
   const openPreview = async (docId: number) => {
-    const full = await api.getDocument(docId);
-    setPreviewDoc(full);
+    try {
+      const [full, versions] = await Promise.all([api.getDocument(docId), api.documentVersions(docId)]);
+      setPreviewDoc(full);
+      setPreviewVersions(versions);
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  };
+
+  const prepareNewVersion = (doc: DocumentItem) => {
+    setParentDocId(doc.id);
+    setTitle(doc.title);
+    setCategory(doc.category);
+    setDomain(doc.manager_domain);
+    setSensitivity(doc.sensitivity);
+    setStatusMsg(`Choose a replacement file above to create the next version of '${doc.title}'.`);
   };
 
   return (
@@ -107,11 +132,7 @@ export const DocumentsView: React.FC<{
               className="col-span-2 px-3 py-2 rounded-xl border border-slate-200 text-xs"
             />
             <select value={domain} onChange={(e) => setDomain(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white">
-              <option value="documentation">Documentation &amp; SOPs</option>
-              <option value="operations">Operations</option>
-              <option value="hr">People &amp; HR</option>
-              <option value="technology">Engineering &amp; Tech</option>
-              <option value="legal">Legal &amp; Compliance</option>
+              {user.capabilities.allowed_managers.map((manager) => <option key={manager} value={manager}>{manager}</option>)}
             </select>
             <select value={sensitivity} onChange={(e) => setSensitivity(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white">
               <option value="public">Public (L1+)</option>
@@ -139,6 +160,7 @@ export const DocumentsView: React.FC<{
             <Sparkles className="w-4 h-4 text-teal-600" />
             Draft a New Document
           </div>
+          <p className="text-[11px] text-slate-500">Uses your configured LLM provider when available. Local mode creates a context-backed outline.</p>
           <textarea
             rows={3}
             value={draftPrompt}
@@ -180,6 +202,7 @@ export const DocumentsView: React.FC<{
                 <Eye className="w-3.5 h-3.5" />
                 Read
               </button>
+              <button type="button" onClick={() => prepareNewVersion(d)} className="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs text-slate-700 shrink-0">New version</button>
             </div>
           ))}
         </div>
@@ -193,6 +216,10 @@ export const DocumentsView: React.FC<{
               </div>
               <div className="max-h-96 overflow-y-auto pr-1">
                 <MarkdownBlock content={previewDoc.content_text || previewDoc.summary} />
+              </div>
+              <div className="border-t border-slate-100 pt-3">
+                <div className="text-[11px] font-semibold text-slate-500 mb-2">Version history</div>
+                <div className="flex flex-wrap gap-2">{previewVersions.map((version) => <button key={version.id} type="button" onClick={() => openPreview(version.id)} className={`px-2.5 py-1 rounded-lg border text-[11px] ${version.id === previewDoc.id ? 'bg-indigo-50 border-indigo-200 text-indigo-700' : 'border-slate-200 text-slate-600'}`}>v{version.version}</button>)}</div>
               </div>
             </div>
           ) : (
@@ -244,8 +271,10 @@ export const ReportsView: React.FC<{
             >
               <option value="weekly">Weekly Report</option>
               <option value="daily">Daily Update</option>
-              <option value="hr">HR Report</option>
-              <option value="project">Project / Tech Report</option>
+              <option value="task">Task Report</option>
+              <option value="meeting">Meeting Report</option>
+              {user.capabilities.allowed_managers.includes('hr') && <option value="hr">HR Report</option>}
+              {user.capabilities.allowed_managers.includes('technology') && <option value="project">Project / Tech Report</option>}
               <option value="management">Management Summary</option>
             </select>
             <input

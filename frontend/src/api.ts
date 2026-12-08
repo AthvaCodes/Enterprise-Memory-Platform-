@@ -1,4 +1,5 @@
-const API_BASE = '/api/v1';
+const API_ORIGIN = import.meta.env.VITE_API_URL?.replace(/\/$/, '');
+const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api/v1` : '/api/v1';
 
 let accessToken: string | null = localStorage.getItem('memory_access_token');
 
@@ -32,7 +33,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   });
 
   if (!res.ok) {
-    let detail = `Request failed (${res.status})`;
+    let detail = `Request failed for ${options.method || 'GET'} ${path} (${res.status})`;
     try {
       const data = await res.json();
       detail = data.detail || detail;
@@ -71,10 +72,16 @@ export const api = {
     request<any>('/tasks', { method: 'POST', body: JSON.stringify(body) }),
   updateTask: (id: number, body: Record<string, unknown>) =>
     request<any>(`/tasks/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  taskComments: (id: number) => request<any[]>(`/tasks/${id}/comments`),
+  addTaskComment: (id: number, content: string) =>
+    request<any>(`/tasks/${id}/comments`, { method: 'POST', body: JSON.stringify({ content }) }),
+  taskHistory: (id: number) => request<any[]>(`/tasks/${id}/history`),
 
   listMeetings: () => request<any[]>('/meetings'),
   createMeeting: (body: Record<string, unknown>) =>
     request<any>('/meetings', { method: 'POST', body: JSON.stringify(body) }),
+  updateMeeting: (id: number, body: Record<string, unknown>) =>
+    request<any>(`/meetings/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   captureMeetingNotes: (id: number, body: { raw_notes: string; transcript: string; auto_create_tasks: boolean }) =>
     request<any>(`/meetings/${id}/capture-notes`, { method: 'POST', body: JSON.stringify(body) }),
   uploadMeetingTranscript: (id: number, file: File) => {
@@ -85,6 +92,7 @@ export const api = {
 
   listDocuments: (search?: string) => request<any[]>(search ? `/documents?search=${encodeURIComponent(search)}` : '/documents'),
   getDocument: (id: number) => request<any>(`/documents/${id}`),
+  documentVersions: (id: number) => request<any[]>(`/documents/${id}/versions`),
   uploadDocument: (formData: FormData) =>
     request<any>('/documents/upload', { method: 'POST', body: formData }),
   draftDocument: (body: Record<string, unknown>) =>

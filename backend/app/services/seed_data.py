@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import ROLE_CAPABILITIES, hash_password
 from app.models.db_models import (
     Department,
@@ -17,12 +18,52 @@ from app.models.db_models import (
     Task,
     User,
 )
-from app.services.rag_service import get_rag_service
+from app.services.rag_service import get_rag_service, index_employee, index_report
 
 
 def seed_initial_company_data(db: Session) -> None:
     """Populate realistic V1 company data if database is empty, and ensure Qdrant index is warm."""
     if db.query(User).count() > 0:
+        # Refresh operational payload metadata so existing installations receive the
+        # same task/meeting access filtering as newly indexed records.
+        rag = get_rag_service()
+        for task in db.query(Task).all():
+            rag.upsert_memory_item(
+                source_id=str(task.id),
+                source_type="task",
+                title=task.title,
+                text=f"Status: {task.status}, Priority: {task.priority}. {task.description}",
+                manager_domain=task.manager_domain,
+                sensitivity="internal",
+                department_id=task.department_id,
+                extra_metadata={"owner_id": task.owner_id, "created_by_id": task.created_by_id},
+            )
+        for meeting in db.query(Meeting).all():
+            rag.upsert_memory_item(
+                source_id=str(meeting.id),
+                source_type="meeting",
+                title=meeting.title,
+                text=f"{meeting.agenda}\n{meeting.summary}\n{meeting.raw_notes}\n{meeting.transcript}",
+                manager_domain="operations",
+                sensitivity="internal",
+                department_id=meeting.department_id,
+                extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
+            )
+        for document in db.query(Document).all():
+            rag.upsert_memory_item(
+                source_id=str(document.id),
+                source_type="document",
+                title=document.title,
+                text=document.content_text,
+                manager_domain=document.manager_domain,
+                sensitivity=document.sensitivity,
+                department_id=document.department_id,
+                extra_metadata={"category": document.category, "version": document.version},
+            )
+        for user in db.query(User).filter(User.is_active.is_(True)).all():
+            index_employee(user)
+        for report in db.query(Report).all():
+            index_report(report)
         return
 
     now = datetime.now(timezone.utc)
@@ -40,7 +81,7 @@ def seed_initial_company_data(db: Session) -> None:
         db.refresh(d)
 
     # 2. Hierarchical Company Users (default demo password: Memory@2026!)
-    demo_pw = hash_password("Memory@2026!")
+    demo_pw = hash_password(get_settings().DEMO_PASSWORD)
     users = {
         "ceo": User(
             email="ceo@memory.ai",
@@ -149,6 +190,7 @@ def seed_initial_company_data(db: Session) -> None:
             manager_domain="operations",
             sensitivity="internal",
             department_id=m.department_id,
+            extra_metadata={"organizer_id": m.organizer_id, "participants": m.participants_json},
         )
 
     # 4. Tasks across domains
@@ -223,6 +265,7 @@ def seed_initial_company_data(db: Session) -> None:
             manager_domain=t.manager_domain,
             sensitivity="internal",
             department_id=t.department_id,
+            extra_metadata={"owner_id": t.owner_id, "created_by_id": t.created_by_id},
         )
 
     # 5. Multi-sensitivity Documents across all 5 AI Manager domains
@@ -411,3 +454,6 @@ def seed_initial_company_data(db: Session) -> None:
     ]
     db.add_all(integrations)
     db.commit()
+    for user in users.values():
+        index_employee(user)
+    index_report(rep)

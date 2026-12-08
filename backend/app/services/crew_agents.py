@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.core.config import DATA_DIR, get_settings
-from app.core.security import ROLE_CAPABILITIES, can_access_document, record_audit_log
+from app.core.security import ROLE_CAPABILITIES, can_access_document, can_access_meeting, can_access_task, record_audit_log
 from app.models.db_models import Document, Meeting, QueryHistory, Task, User
 from app.services.rag_service import get_rag_service
 
@@ -224,6 +224,8 @@ class QdrantMemorySearchTool(BaseTool):
     user_role: str = "employee"
     user_clearance: int = 1
     user_department_id: Optional[int] = None
+    user_id: Optional[int] = None
+    user_name: Optional[str] = None
     manager_domains: Optional[List[str]] = None
 
     def _run(self, query: str) -> str:
@@ -233,6 +235,8 @@ class QdrantMemorySearchTool(BaseTool):
             user_role=self.user_role,
             user_clearance=self.user_clearance,
             user_department_id=self.user_department_id,
+            user_id=self.user_id,
+            user_name=self.user_name,
             manager_domains=self.manager_domains,
             limit=6,
         )
@@ -312,6 +316,8 @@ def build_crewai_agent(manager_key: str, user: User, llm: Optional[LLM] = None) 
         user_role=user.role,
         user_clearance=user.clearance_level,
         user_department_id=user.department_id,
+        user_id=user.id,
+        user_name=user.full_name,
         manager_domains=None if manager_key == "operations" else [manager_key, "documentation"],
     )
     kwargs: Dict[str, Any] = {
@@ -339,6 +345,58 @@ def _resolve_crewai_llm() -> Optional[LLM]:
     return None
 
 
+def draft_document_content(*, title: str, prompt: str, manager_domain: str, user: User) -> Tuple[str, str]:
+    """Draft against the caller's accessible company context, using the configured LLM when available."""
+    rag = get_rag_service()
+    context = rag.search_memory(
+        query=prompt,
+        user_role=user.role,
+        user_clearance=user.clearance_level,
+        user_department_id=user.department_id,
+        user_id=user.id,
+        user_name=user.full_name,
+        manager_domains=None,
+        limit=5,
+    )
+    provider = get_settings().effective_llm_provider
+    llm = _resolve_crewai_llm()
+    if llm is None:
+        context_lines = [f"- **{item['title']}**: {item['excerpt']}" for item in context]
+        context_section = "\n".join(context_lines) if context_lines else "No matching company context was found for this draft."
+        content = (
+            f"# {title.strip()}\n\n"
+            f"## Draft brief\n{prompt.strip()}\n\n"
+            "## Relevant company context\n"
+            f"{context_section}\n\n"
+            "## Items to complete before approval\n"
+            "- Confirm the responsible owner and approver.\n"
+            "- Add any required dates, systems, and department-specific steps.\n"
+            "- Review this outline with the relevant team before adoption.\n"
+        )
+        return content, "local-outline"
+
+    try:
+        agent = build_crewai_agent(manager_domain, user=user, llm=llm)
+        task = CrewTask(
+            description=(
+                f"Draft a useful, specific company document titled '{title.strip()}'.\n"
+                f"Document brief:\n{prompt.strip()}\n\n"
+                f"Accessible company context (use as factual sources only):\n{json.dumps(context, indent=2)}\n\n"
+                "Produce a complete Markdown draft with a clear purpose, actionable sections, and owner/review guidance. "
+                "Do not invent company policy or facts absent from the brief or sources; mark missing decisions as TBD."
+            ),
+            expected_output="A complete, factual Markdown document draft grounded in the provided company context.",
+            agent=agent,
+        )
+        result = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False).kickoff()
+        content = str(result).strip()
+        if not content:
+            raise RuntimeError("The configured AI provider returned an empty draft.")
+        return content, f"crewai-{provider}"
+    except Exception as exc:
+        raise RuntimeError("The configured AI provider could not generate this draft.") from exc
+
+
 def _maybe_execute_authorized_action(
     db: Session,
     *,
@@ -358,7 +416,7 @@ def _maybe_execute_authorized_action(
 
     # 1. Schedule a meeting / standup
     if any(verb in lower for verb in ("schedule", "book", "set up", "prepare")) and any(
-        noun in lower for noun in ("standup", "meeting", "sync", "review call")
+        noun in lower for noun in ("standup", "meeting", "meet", "sync", "review call")
     ):
         if not caps.get("can_schedule_meetings", False):
             actions.append(
@@ -371,13 +429,12 @@ def _maybe_execute_authorized_action(
         else:
             when = datetime.now(timezone.utc) + timedelta(days=1 if "tomorrow" in lower else 0, hours=2)
             when = when.replace(hour=10, minute=0, second=0, microsecond=0) if "tomorrow" in lower else when
-            open_tasks = (
-                db.query(Task)
+            open_tasks = [
+                task for task in db.query(Task)
                 .filter(Task.status.in_(["todo", "in_progress", "blocked"]))
-                .order_by(Task.priority.desc())
-                .limit(5)
-                .all()
-            )
+                .order_by(Task.priority.desc()).all()
+                if can_access_task(user, task)
+            ][:5]
             agenda_lines = ["1. Quick progress & blockers check"] + [
                 f"{idx + 2}. Review [{t.priority.upper()}] {t.title}" for idx, t in enumerate(open_tasks)
             ]
@@ -406,6 +463,7 @@ def _maybe_execute_authorized_action(
                 manager_domain="operations",
                 sensitivity="internal",
                 department_id=meeting.department_id,
+                extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
             )
             record_audit_log(
                 db,
@@ -431,6 +489,8 @@ def _maybe_execute_authorized_action(
         noun in lower for noun in ("document", "onboarding", "sop", "template", "checklist")
     ):
         domain = "hr" if "onboarding" in lower or "employee" in lower else "documentation"
+        if domain not in caps.get("allowed_managers", []):
+            return [{"type": "permission_denied", "action": "create_document", "detail": "Your role cannot create documents for this manager domain."}]
         title = "Employee Onboarding Document" if "onboarding" in lower else "Company SOP Draft"
         content = (
             f"# {title}\n"
@@ -491,8 +551,17 @@ def _maybe_execute_authorized_action(
         )
 
     # 3. Create task if explicitly asked ("create task ...", "assign task ...")
-    elif any(phrase in lower for phrase in ("create task", "add task", "new task", "assign task")):
-        clean_title = re.sub(r"^(create|add|new|assign)\s+(a\s+)?task\s*(to|for|:)?\s*", "", query, flags=re.IGNORECASE).strip()
+    elif re.search(r"\b(create|add|new|assign)\s+(?:a\s+)?task\b", lower):
+        if not caps.get("can_create_tasks", False):
+            return [{"type": "permission_denied", "action": "create_task", "detail": "Your role cannot create tasks."}]
+        if primary_manager not in caps.get("allowed_managers", []):
+            return [{"type": "permission_denied", "action": "create_task", "detail": "Your role cannot create tasks for this manager domain."}]
+        clean_title = re.sub(
+            r"^(create|add|new|assign)\s+(?:a\s+)?task\s+(?:(?:called|named)\s+)?",
+            "",
+            query,
+            flags=re.IGNORECASE,
+        ).strip(" \t:-")
         if clean_title:
             task = Task(
                 title=clean_title[:200],
@@ -516,6 +585,7 @@ def _maybe_execute_authorized_action(
                 manager_domain=task.manager_domain,
                 sensitivity="internal",
                 department_id=task.department_id,
+                extra_metadata={"owner_id": task.owner_id, "created_by_id": task.created_by_id},
             )
             actions.append(
                 {
@@ -563,14 +633,18 @@ def _build_local_rag_synthesis(
 
     # Live tasks & follow-ups
     if primary_manager == "operations" or any(k in lower for k in ("pending", "task", "week", "report", "standup", "meeting", "decide", "overdue")):
-        pending_tasks = (
+        pending_tasks = [
+            t for t in (
             db.query(Task)
             .filter(Task.status.in_(["todo", "in_progress", "blocked"]))
             .order_by(Task.due_date.asc().nullslast())
-            .limit(6)
             .all()
-        )
-        recent_meetings = db.query(Meeting).order_by(Meeting.scheduled_at.desc()).limit(3).all()
+            ) if can_access_task(user, t)
+        ][:6]
+        recent_meetings = [
+            m for m in db.query(Meeting).order_by(Meeting.scheduled_at.desc()).all()
+            if can_access_meeting(user, m)
+        ][:3]
 
         if pending_tasks and any(k in lower for k in ("pending", "task", "week", "report", "standup", "overdue")):
             lines = []
@@ -635,8 +709,26 @@ def execute_single_box_query(
     """Route a single-box query to specialized CrewAI manager agent(s) with Qdrant RAG."""
     start = time.perf_counter()
     routing = route_query_to_managers(query)
-    primary_key: str = routing["primary_manager"]
-    activated = routing["activated_managers"]
+    requested_primary = routing["primary_manager"]
+    caps = ROLE_CAPABILITIES.get(user.role, ROLE_CAPABILITIES["employee"])
+    allowed_managers = set(caps.get("allowed_managers", []))
+    activated = [m for m in routing["activated_managers"] if m["key"] in allowed_managers]
+    if not activated:
+        fallback = next((key for key in ("operations", "documentation", "technology", "hr", "legal") if key in allowed_managers), "operations")
+        activated = [{
+            "key": fallback,
+            "name": MANAGER_SPECS[fallback]["name"],
+            "short_name": MANAGER_SPECS[fallback]["short_name"],
+            "accent": MANAGER_SPECS[fallback]["accent"],
+            "confidence": 0.55,
+            "matched_signals": [],
+            "is_primary": True,
+        }]
+    primary_key = next((m["key"] for m in activated if m["key"] == routing["primary_manager"]), activated[0]["key"])
+    for manager in activated:
+        manager["is_primary"] = manager["key"] == primary_key
+    routing["primary_manager"] = primary_key
+    routing["activated_managers"] = activated
 
     rag = get_rag_service()
     # Query Qdrant scoped strictly to user's clearance and department
@@ -645,6 +737,8 @@ def execute_single_box_query(
         user_role=user.role,
         user_clearance=user.clearance_level,
         user_department_id=user.department_id,
+        user_id=user.id,
+        user_name=user.full_name,
         manager_domains=None,
         limit=6,
     )
@@ -652,14 +746,15 @@ def execute_single_box_query(
     actions_taken = _maybe_execute_authorized_action(
         db,
         query=query,
-        primary_manager=primary_key,
+        primary_manager=requested_primary,
         user=user,
         execute_actions=execute_actions,
     )
 
     llm = _resolve_crewai_llm()
-    # Always construct genuine CrewAI Agent objects for the activated managerial roles
-    crew_agents = [build_crewai_agent(m["key"], user=user, llm=llm) for m in activated]
+    # Local mode uses the deterministic RAG synthesis below and must not trigger
+    # CrewAI's implicit OpenAI default when no provider is configured.
+    crew_agents = [build_crewai_agent(m["key"], user=user, llm=llm) for m in activated] if llm is not None else []
     execution_mode = "crewai-local-rag"
     response_markdown = ""
 

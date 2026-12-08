@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -100,6 +100,7 @@ class TaskUpdate(BaseModel):
     priority: Optional[str] = None
     due_date: Optional[datetime] = None
     owner_id: Optional[int] = None
+    dependencies: Optional[List[int]] = None
     is_recurring: Optional[bool] = None
     recurrence_rule: Optional[str] = None
 
@@ -121,6 +122,16 @@ class MeetingCreate(BaseModel):
     department_id: Optional[int] = None
 
 
+class MeetingUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, min_length=2, max_length=240)
+    agenda: Optional[str] = None
+    scheduled_at: Optional[datetime] = None
+    duration_minutes: Optional[int] = None
+    is_recurring: Optional[bool] = None
+    recurrence_rule: Optional[str] = None
+    status: Optional[str] = None
+
+
 class MeetingNotesCaptureRequest(BaseModel):
     raw_notes: str = ""
     transcript: str = ""
@@ -137,7 +148,7 @@ class DocumentDraftRequest(BaseModel):
 
 
 class ReportGenerateRequest(BaseModel):
-    report_type: str = "weekly"
+    report_type: Literal["daily", "weekly", "meeting", "task", "hr", "project", "management"] = "weekly"
     title: Optional[str] = None
     focus_topic: str = ""
 

@@ -26,13 +26,17 @@ Built with **FastAPI**, **CrewAI**, **Qdrant** (free embedded vector database), 
 ### 1. Backend (FastAPI + CrewAI + Qdrant)
 ```powershell
 cd backend
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env  # then edit .env if using a hosted AI provider
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
 ```
-*(Optional)* Copy `backend/.env.example` to `backend/.env` and add `OPENAI_API_KEY` or `GEMINI_API_KEY` to switch from `crewai-local-rag` synthesis to live LLM `Crew.kickoff()`. Without any API key, MEMORY works 100% locally and free out-of-the-box!
+SQLite and embedded Qdrant are the free local defaults. For hosted generation, set `LLM_PROVIDER=openai` with `OPENAI_API_KEY`, or `LLM_PROVIDER=gemini` with `GEMINI_API_KEY` in `backend/.env`. Ollama works with `LLM_PROVIDER=ollama` and a locally running Ollama server. Retrieval and deterministic local responses need no provider key. Replace `SECRET_KEY` with a strong random value before deployment. Qdrant Cloud is optional; configure its URL/key only for remote mode.
 
 ### 2. Frontend (React + Vite + Tailwind)
 ```powershell
 cd frontend
+npm ci
 npm run dev
 ```
 Open `http://localhost:5173`.

@@ -54,6 +54,7 @@ export default function App() {
 
   const [latestResponse, setLatestResponse] = useState<AIQueryResponse | null>(null);
   const [isQuerying, setIsQuerying] = useState(false);
+  const [queryError, setQueryError] = useState<string | null>(null);
   const [queryHistory, setQueryHistory] = useState<any[]>([]);
   const [vectorStats, setVectorStats] = useState<any>(null);
 
@@ -131,11 +132,18 @@ export default function App() {
   const handleAIQuery = async (query: string, executeActions = true) => {
     if (!user) return;
     setIsQuerying(true);
+    setQueryError(null);
     setActiveTab('command');
     try {
       const res = await api.aiQuery(query, executeActions);
       setLatestResponse(res);
-      await loadWorkspaceData(user);
+      try {
+        await loadWorkspaceData(user);
+      } catch (error) {
+        setQueryError(`The answer was generated, but workspace refresh failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+      }
+    } catch (error) {
+      setQueryError(error instanceof Error ? error.message : 'MEMORY could not complete that request.');
     } finally {
       setIsQuerying(false);
     }
@@ -259,6 +267,7 @@ export default function App() {
               latestResponse={latestResponse}
               recentQueries={queryHistory}
               isQuerying={isQuerying}
+              queryError={queryError}
               onSubmitQuery={handleAIQuery}
             />
           )}
@@ -270,10 +279,10 @@ export default function App() {
             />
           )}
           {activeTab === 'tasks' && (
-            <TasksView tasks={tasks} onRefresh={() => loadWorkspaceData(user)} />
+            <TasksView tasks={tasks} user={user} members={orgData?.members || []} onRefresh={() => loadWorkspaceData(user)} />
           )}
           {activeTab === 'meetings' && (
-            <MeetingsView user={user} meetings={meetings} onRefresh={() => loadWorkspaceData(user)} />
+            <MeetingsView user={user} members={orgData?.members || []} meetings={meetings} onRefresh={() => loadWorkspaceData(user)} />
           )}
           {activeTab === 'documents' && (
             <DocumentsView user={user} documents={documents} onRefresh={() => loadWorkspaceData(user)} />

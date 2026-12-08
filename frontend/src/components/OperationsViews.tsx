@@ -228,30 +228,98 @@ export const DailyOperationsView: React.FC<{
 /* -------------------- TASKS & FOLLOW-UPS VIEW -------------------- */
 export const TasksView: React.FC<{
   tasks: TaskItem[];
+  user: User;
+  members: User[];
   onRefresh: () => void;
-}> = ({ tasks, onRefresh }) => {
+}> = ({ tasks, user, members, onRefresh }) => {
   const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
   const [priority, setPriority] = useState('medium');
   const [domain, setDomain] = useState('operations');
+  const [ownerId, setOwnerId] = useState(String(user.id));
+  const [dueDate, setDueDate] = useState('');
+  const [repeatWeekly, setRepeatWeekly] = useState(false);
+  const [dependencies, setDependencies] = useState<number[]>([]);
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [expandedTask, setExpandedTask] = useState<number | null>(null);
+  const [comments, setComments] = useState<any[]>([]);
+  const [history, setHistory] = useState<any[]>([]);
+  const [commentDraft, setCommentDraft] = useState('');
+
+  const assignableMembers = members.filter((member) => user.role === 'executive' || member.department_id === user.department_id);
+  const allowedDomains = user.capabilities.allowed_managers;
+  const canManageTask = (task: TaskItem) =>
+    user.role === 'executive' || task.owner_id === user.id ||
+    (['team_lead', 'dept_manager'].includes(user.role) && task.department_id === user.department_id) ||
+    (user.role === 'hr_admin' && ['hr', 'legal'].includes(task.manager_domain));
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) return;
     setBusy(true);
+    setErr(null);
     try {
-      await api.createTask({ title, priority, manager_domain: domain });
+      await api.createTask({
+        title, description, priority, manager_domain: domain,
+        owner_id: ownerId ? Number(ownerId) : user.id,
+        due_date: dueDate ? new Date(dueDate).toISOString() : null,
+        is_recurring: repeatWeekly,
+        recurrence_rule: repeatWeekly ? 'FREQ=WEEKLY' : '',
+        dependencies,
+      });
       setTitle('');
+      setDescription('');
+      setDueDate('');
+      setDependencies([]);
       await onRefresh();
+    } catch (e: any) {
+      setErr(e.message);
     } finally {
       setBusy(false);
     }
   };
 
   const changeStatus = async (id: number, status: TaskItem['status']) => {
-    await api.updateTask(id, { status });
-    await onRefresh();
+    setErr(null);
+    try {
+      await api.updateTask(id, { status });
+      await onRefresh();
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  };
+
+  const showTaskDetails = async (taskId: number) => {
+    if (expandedTask === taskId) {
+      setExpandedTask(null);
+      return;
+    }
+    setExpandedTask(taskId);
+    setErr(null);
+    try {
+      const [taskComments, taskHistory] = await Promise.all([api.taskComments(taskId), api.taskHistory(taskId)]);
+      setComments(taskComments);
+      setHistory(taskHistory);
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  };
+
+  const submitComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!expandedTask || !commentDraft.trim()) return;
+    setErr(null);
+    try {
+      await api.addTaskComment(expandedTask, commentDraft.trim());
+      setCommentDraft('');
+      const [taskComments, taskHistory] = await Promise.all([api.taskComments(expandedTask), api.taskHistory(expandedTask)]);
+      setComments(taskComments);
+      setHistory(taskHistory);
+    } catch (e: any) {
+      setErr(e.message);
+    }
   };
 
   const toggleMainCheckbox = async (t: TaskItem) => {
@@ -303,12 +371,14 @@ export const TasksView: React.FC<{
         </div>
       </div>
 
+      {err && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">{err}</div>}
+
       {/* Quick Create Task */}
       <form
         onSubmit={handleCreate}
         className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
       >
-        <div className="md:col-span-5">
+        <div className="md:col-span-4">
           <label className="block text-[11px] font-medium text-slate-600 mb-1">New Task or Follow-Up</label>
           <input
             value={title}
@@ -319,17 +389,17 @@ export const TasksView: React.FC<{
           />
         </div>
         <div className="md:col-span-3">
+          <label className="block text-[11px] font-medium text-slate-600 mb-1">Details</label>
+          <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional description" className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm" />
+        </div>
+        <div className="md:col-span-2">
           <label className="block text-[11px] font-medium text-slate-600 mb-1">Team</label>
           <select
             value={domain}
             onChange={(e) => setDomain(e.target.value)}
             className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
           >
-            <option value="operations">Operations</option>
-            <option value="hr">People &amp; HR</option>
-            <option value="documentation">Documentation</option>
-            <option value="technology">Engineering</option>
-            <option value="legal">Legal &amp; Compliance</option>
+            {allowedDomains.map((value) => <option key={value} value={value}>{TEAM_LABELS[value] || value}</option>)}
           </select>
         </div>
         <div className="md:col-span-2">
@@ -345,6 +415,25 @@ export const TasksView: React.FC<{
             <option value="urgent">Urgent</option>
           </select>
         </div>
+        <div className="md:col-span-3">
+          <label className="block text-[11px] font-medium text-slate-600 mb-1">Assign to</label>
+          <select value={ownerId} onChange={(e) => setOwnerId(e.target.value)} disabled={!user.capabilities.can_assign_others} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white">
+            {assignableMembers.map((member) => <option key={member.id} value={member.id}>{member.full_name}</option>)}
+          </select>
+        </div>
+        <div className="md:col-span-3">
+          <label className="block text-[11px] font-medium text-slate-600 mb-1">Due date</label>
+          <input type="datetime-local" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm" />
+        </div>
+        <div className="md:col-span-3">
+          <label className="block text-[11px] font-medium text-slate-600 mb-1">Depends on</label>
+          <select multiple value={dependencies.map(String)} onChange={(e) => setDependencies(Array.from(e.currentTarget.selectedOptions, (option) => Number(option.value)))} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white h-20">
+            {tasks.filter((task) => task.status !== 'done').map((task) => <option key={task.id} value={task.id}>#{task.id} {task.title}</option>)}
+          </select>
+        </div>
+        <label className="md:col-span-2 flex items-center gap-2 text-xs text-slate-600 pb-2">
+          <input type="checkbox" checked={repeatWeekly} onChange={(e) => setRepeatWeekly(e.target.checked)} /> Repeat weekly
+        </label>
         <div className="md:col-span-2">
           <button
             type="submit"
@@ -368,18 +457,17 @@ export const TasksView: React.FC<{
             const isDone = t.status === 'done';
             const isAlmost = t.status === 'in_progress';
             const meta = STATUS_META[t.status] || STATUS_META.todo;
+            const editable = canManageTask(t);
+            const reassignable = user.capabilities.can_assign_others && (user.role === 'executive' || t.department_id === user.department_id);
 
             return (
-              <div
-                key={t.id}
-                className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition ${
-                  isDone ? 'bg-slate-50/50' : 'hover:bg-slate-50/50'
-                }`}
-              >
+              <div key={t.id}>
+              <div className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition ${isDone ? 'bg-slate-50/50' : 'hover:bg-slate-50/50'}`}>
                 <div className="flex items-start gap-3.5 min-w-0 flex-1">
                   {/* Primary Completion Checkbox */}
                   <button
                     type="button"
+                    disabled={!editable}
                     onClick={() => toggleMainCheckbox(t)}
                     title={isDone ? 'Mark as Pending' : 'Mark as Done'}
                     className={`mt-0.5 w-5 h-5 rounded-md border-2 flex items-center justify-center shrink-0 transition ${
@@ -435,6 +523,7 @@ export const TasksView: React.FC<{
                       <button
                         key={opt.key}
                         type="button"
+                        disabled={!editable}
                         onClick={() => changeStatus(t.id, opt.key)}
                         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition ${
                           active
@@ -456,6 +545,41 @@ export const TasksView: React.FC<{
                     );
                   })}
                 </div>
+                <button type="button" onClick={() => showTaskDetails(t.id)} className="text-[11px] font-medium text-indigo-700 hover:underline shrink-0">
+                  {expandedTask === t.id ? 'Hide details' : 'Details'}
+                </button>
+              </div>
+              {expandedTask === t.id && (
+                <div className="border-t border-slate-100 bg-slate-50/60 p-4 grid grid-cols-1 md:grid-cols-2 gap-5">
+                  <div className="space-y-3">
+                    <div>
+                      <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Task details</div>
+                      <p className="text-xs text-slate-700 mt-1">{t.description || 'No description provided.'}</p>
+                      <p className="text-[11px] text-slate-500 mt-2">{t.is_recurring ? `Repeats: ${t.recurrence_rule || 'recurring'}` : 'Does not repeat'}</p>
+                      {t.dependencies.length > 0 && <p className="text-[11px] text-slate-500 mt-1">Depends on: {t.dependencies.map((id) => `#${id}`).join(', ')}</p>}
+                    </div>
+                    {reassignable && (
+                      <label className="block text-[11px] text-slate-600">Assign to
+                        <select value={String(t.owner_id || '')} onChange={async (e) => {
+                          try { await api.updateTask(t.id, { owner_id: Number(e.target.value) }); await onRefresh(); }
+                          catch (e: any) { setErr(e.message); }
+                        }} className="mt-1 w-full px-3 py-2 rounded-lg border border-slate-200 text-xs bg-white">
+                          {assignableMembers.filter((member) => user.role === 'executive' || member.department_id === t.department_id).map((member) => <option key={member.id} value={member.id}>{member.full_name}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <div>
+                      <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">Activity</div>
+                      {history.length ? history.map((event, index) => <p key={`${event.created_at}-${index}`} className="text-[11px] text-slate-600">{event.action.replace(/_/g, ' ')} · {event.user_email || 'System'} · {new Date(event.created_at).toLocaleString()}</p>) : <p className="text-[11px] text-slate-400">No recorded activity yet.</p>}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-2">Comments</div>
+                    <div className="space-y-2 mb-3">{comments.length ? comments.map((comment) => <div key={comment.id} className="rounded-lg bg-white border border-slate-200 p-2.5"><div className="text-[10px] text-slate-400">{comment.author_name} · {new Date(comment.created_at).toLocaleString()}</div><p className="text-xs text-slate-700 mt-1">{comment.content}</p></div>) : <p className="text-[11px] text-slate-400">No comments yet.</p>}</div>
+                    {editable && <form onSubmit={submitComment} className="flex gap-2"><input value={commentDraft} onChange={(e) => setCommentDraft(e.target.value)} maxLength={2000} placeholder="Add a comment" className="flex-1 px-3 py-2 rounded-lg border border-slate-200 text-xs"/><button className="px-3 py-2 rounded-lg bg-slate-900 text-white text-xs">Add</button></form>}
+                  </div>
+                </div>
+              )}
               </div>
             );
           })
@@ -468,12 +592,17 @@ export const TasksView: React.FC<{
 /* -------------------- MEETINGS & NOTES CAPTURE -------------------- */
 export const MeetingsView: React.FC<{
   user: User;
+  members: User[];
   meetings: MeetingItem[];
   onRefresh: () => void;
-}> = ({ user, meetings, onRefresh }) => {
+}> = ({ user, members, meetings, onRefresh }) => {
   const [title, setTitle] = useState('');
   const [agenda, setAgenda] = useState('');
   const [platform, setPlatform] = useState('google_meet');
+  const [scheduledAt, setScheduledAt] = useState('');
+  const [duration, setDuration] = useState('30');
+  const [repeatWeekly, setRepeatWeekly] = useState(false);
+  const [participants, setParticipants] = useState<string[]>([]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingItem | null>(meetings[0] || null);
   const [rawNotes, setRawNotes] = useState('');
   const [transcript, setTranscript] = useState('');
@@ -484,9 +613,18 @@ export const MeetingsView: React.FC<{
     e.preventDefault();
     setErr(null);
     try {
-      const m = await api.createMeeting({ title, agenda, platform });
+      const m = await api.createMeeting({
+        title, agenda, platform,
+        scheduled_at: scheduledAt ? new Date(scheduledAt).toISOString() : null,
+        duration_minutes: Number(duration),
+        is_recurring: repeatWeekly,
+        recurrence_rule: repeatWeekly ? 'FREQ=WEEKLY' : '',
+        participants,
+      });
       setTitle('');
       setAgenda('');
+      setScheduledAt('');
+      setParticipants([]);
       setSelectedMeeting(m);
       await onRefresh();
     } catch (e: any) {
@@ -517,12 +655,17 @@ export const MeetingsView: React.FC<{
 
   const handleTranscriptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!selectedMeeting || !e.target.files?.[0]) return;
-    const res = await api.uploadMeetingTranscript(selectedMeeting.id, e.target.files[0]);
-    setSelectedMeeting(res.meeting);
-    setCaptureResult(
-      `Uploaded transcript! Extracted ${res.meeting.decisions.length} decision(s) and ${res.created_tasks.length} task(s).`
-    );
-    await onRefresh();
+    setErr(null);
+    try {
+      const res = await api.uploadMeetingTranscript(selectedMeeting.id, e.target.files[0]);
+      setSelectedMeeting(res.meeting);
+      setCaptureResult(`Uploaded transcript! Extracted ${res.meeting.decisions.length} decision(s) and ${res.created_tasks.length} task(s).`);
+      await onRefresh();
+    } catch (e: any) {
+      setErr(e.message);
+    } finally {
+      e.target.value = '';
+    }
   };
 
   return (
@@ -548,7 +691,7 @@ export const MeetingsView: React.FC<{
           onSubmit={handleSchedule}
           className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
         >
-          <div className="md:col-span-4">
+          <div className="md:col-span-3">
             <label className="block text-[11px] font-medium text-slate-600 mb-1">Meeting Title</label>
             <input
               value={title}
@@ -558,7 +701,7 @@ export const MeetingsView: React.FC<{
               className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
             />
           </div>
-          <div className="md:col-span-4">
+          <div className="md:col-span-3">
             <label className="block text-[11px] font-medium text-slate-600 mb-1">Agenda</label>
             <input
               value={agenda}
@@ -580,6 +723,23 @@ export const MeetingsView: React.FC<{
             </select>
           </div>
           <div className="md:col-span-2">
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">Date &amp; time</label>
+            <input type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">Duration (minutes)</label>
+            <input type="number" min="1" max="600" value={duration} onChange={(e) => setDuration(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+          </div>
+          <div className="md:col-span-3">
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">Participants</label>
+            <select multiple value={participants} onChange={(e) => setParticipants(Array.from(e.currentTarget.selectedOptions, (option) => option.value))} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white h-20">
+              {members.filter((member) => user.role === 'executive' || member.department_id === user.department_id).map((member) => <option key={member.id} value={member.full_name}>{member.full_name}</option>)}
+            </select>
+          </div>
+          <label className="md:col-span-2 flex items-center gap-2 text-xs text-slate-600 pb-2">
+            <input type="checkbox" checked={repeatWeekly} onChange={(e) => setRepeatWeekly(e.target.checked)} /> Repeat weekly
+          </label>
+          <div className="md:col-span-2">
             <button
               type="submit"
               className="w-full py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-1.5"
@@ -594,17 +754,12 @@ export const MeetingsView: React.FC<{
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200/80 shadow-sm divide-y divide-slate-100">
           {meetings.map((m) => (
-            <button
-              key={m.id}
-              onClick={() => {
-                setSelectedMeeting(m);
-                setRawNotes(m.raw_notes || '');
-                setTranscript(m.transcript || '');
-              }}
-              className={`w-full text-left p-4 transition ${
-                selectedMeeting?.id === m.id ? 'bg-indigo-50/50' : 'hover:bg-slate-50'
-              }`}
-            >
+            <div key={m.id} className={`p-4 transition ${selectedMeeting?.id === m.id ? 'bg-indigo-50/50' : 'hover:bg-slate-50'}`}>
+            <button type="button" onClick={() => {
+              setSelectedMeeting(m);
+              setRawNotes(m.raw_notes || '');
+              setTranscript(m.transcript || '');
+            }} className="w-full text-left">
               <div className="flex items-center justify-between gap-2 mb-1">
                 <span className="text-sm font-semibold text-slate-900 truncate">{m.title}</span>
                 <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
@@ -613,6 +768,14 @@ export const MeetingsView: React.FC<{
               </div>
               <p className="text-xs text-slate-500 line-clamp-2">{m.summary || m.agenda}</p>
             </button>
+            <div className="flex items-center justify-between mt-2">
+              <span className="text-[10px] text-slate-400">{new Date(m.scheduled_at).toLocaleString()} · {m.duration_minutes} min{m.is_recurring ? ' · Recurring' : ''} · {m.status}</span>
+              {user.capabilities.can_schedule_meetings && m.status === 'scheduled' && <button type="button" onClick={async () => {
+                try { const updated = await api.updateMeeting(m.id, { status: 'cancelled' }); if (selectedMeeting?.id === m.id) setSelectedMeeting(updated); await onRefresh(); }
+                catch (e: any) { setErr(e.message); }
+              }} className="text-[10px] text-rose-600 hover:underline">Cancel</button>}
+            </div>
+            </div>
           ))}
         </div>
 

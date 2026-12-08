@@ -50,7 +50,7 @@ const HIERARCHY_ACCOUNTS = [
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
   const [email, setEmail] = useState('ceo@memory.ai');
-  const [password, setPassword] = useState('Memory@2026!');
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -67,18 +67,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
     }
   };
 
-  const quickLogin = async (acctEmail: string) => {
+  const selectAccount = (acctEmail: string) => {
     setEmail(acctEmail);
-    setPassword('Memory@2026!');
-    setLoading(true);
+    setPassword('');
     setError(null);
-    try {
-      await onLogin(acctEmail, 'Memory@2026!');
-    } catch (err: any) {
-      setError(err.message || 'Sign in failed');
-    } finally {
-      setLoading(false);
-    }
   };
 
   return (
@@ -108,11 +100,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
               </div>
             )}
 
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={handleSubmit} autoComplete="off" className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">Corporate Email</label>
                 <input
                   type="email"
+                  autoComplete="off"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -125,6 +118,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">Password</label>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -161,11 +155,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
               <h3 className="text-sm font-semibold text-slate-900">Corporate Hierarchy Accounts</h3>
             </div>
             <span className="text-[11px] font-medium px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">
-              1-Click Role Switch
+              Account Selector
             </span>
           </div>
           <p className="text-xs text-slate-500 mb-4">
-            Select any hierarchy level below to test role-based permissions, RAG document clearance, and AI manager capabilities.
+            Select an account to fill its email, then enter the password manually to test role-based permissions.
           </p>
 
           <div className="space-y-2.5">
@@ -174,7 +168,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLogin }) => {
                 key={acct.email}
                 type="button"
                 disabled={loading}
-                onClick={() => quickLogin(acct.email)}
+                onClick={() => selectAccount(acct.email)}
                 className="w-full text-left p-3.5 rounded-xl border border-slate-200/80 hover:border-indigo-300 hover:bg-indigo-50/30 transition group flex items-center justify-between gap-3"
               >
                 <div className="min-w-0">

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 import uuid
 from collections import defaultdict, deque
@@ -257,6 +258,56 @@ def can_access_document(user, doc) -> bool:
     if doc.sensitivity == "confidential" and user.role == "hr_admin":
         return doc.manager_domain in {"hr", "legal", "documentation", "operations"}
     return True
+
+
+def can_access_task(user, task) -> bool:
+    """Keep task visibility scoped to its owner/creator and responsible department."""
+    if user.role == "executive":
+        return True
+    if user.id in {task.owner_id, task.created_by_id}:
+        return True
+    if user.role == "hr_admin" and task.manager_domain in {"hr", "legal"}:
+        return True
+    if user.department_id is not None and task.department_id == user.department_id:
+        if user.role in {"team_lead", "dept_manager"}:
+            return True
+    return False
+
+
+def can_access_meeting(user, meeting) -> bool:
+    """Limit meeting notes and transcripts to participants and their department."""
+    if user.role == "executive":
+        return True
+    if user.id == meeting.organizer_id:
+        return True
+    try:
+        participants = json.loads(meeting.participants_json or "[]")
+    except (TypeError, ValueError):
+        participants = []
+    if user.full_name in participants:
+        return True
+    if user.department_id is not None and meeting.department_id == user.department_id:
+        return True
+    return False
+
+
+def can_manage_task(user, task) -> bool:
+    """Owners may update their own tasks; departmental leads may manage scoped tasks."""
+    if user.role == "executive":
+        return True
+    if user.id == task.owner_id:
+        return True
+    if user.role == "hr_admin" and task.manager_domain in {"hr", "legal"}:
+        return True
+    if user.department_id is not None and user.department_id == task.department_id:
+        if user.role in {"team_lead", "dept_manager"}:
+            return True
+    return False
+
+
+def can_access_report(user, report) -> bool:
+    """Reports contain aggregated operational data; expose only to their creator or executives."""
+    return user.role == "executive" or report.created_by_id == user.id
 
 
 def record_audit_log(

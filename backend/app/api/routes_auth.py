@@ -24,6 +24,7 @@ from app.core.security import (
 )
 from app.models.db_models import Department, User
 from app.schemas.api_schemas import LoginRequest, RegisterUserRequest, TokenResponse, UserOut
+from app.services.rag_service import index_employee
 
 router = APIRouter(prefix="/auth", tags=["Authentication & Hierarchy"])
 
@@ -112,6 +113,8 @@ def register_user(
         raise HTTPException(status_code=400, detail="Invalid hierarchy role")
     if payload.role == "executive" and admin_user.role != "executive":
         raise HTTPException(status_code=403, detail="Only Executives can create Executive accounts")
+    if payload.department_id is not None and not db.query(Department).filter(Department.id == payload.department_id).first():
+        raise HTTPException(status_code=400, detail="Department not found")
 
     clearance = ROLE_CAPABILITIES[payload.role]["max_clearance"]
     user = User(
@@ -127,6 +130,7 @@ def register_user(
     db.add(user)
     db.commit()
     db.refresh(user)
+    index_employee(user)
 
     record_audit_log(
         db,

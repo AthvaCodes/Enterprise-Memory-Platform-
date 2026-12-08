@@ -17,20 +17,28 @@ from app.core.security import (
     get_current_user,
     record_audit_log,
     require_min_role,
+    require_roles,
 )
 from app.models.db_models import AuditLog, Department, IntegrationConnection, Meeting, User
 from app.schemas.api_schemas import IntegrationConfigUpdate, UpdateUserRoleRequest
 from app.services.integrations.adapters import get_adapter
 from app.services.meeting_processor import process_meeting_notes
-from app.services.rag_service import get_rag_service
+from app.services.rag_service import get_rag_service, index_employee
 
 router = APIRouter(tags=["Organization, Integrations & Security"])
 
 
 @router.get("/org/overview")
 def org_overview(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    depts = db.query(Department).order_by(Department.name.asc()).all()
-    users = db.query(User).order_by(User.clearance_level.desc(), User.full_name.asc()).all()
+    if current_user.role in {"executive", "hr_admin"}:
+        depts = db.query(Department).order_by(Department.name.asc()).all()
+        users = db.query(User).order_by(User.clearance_level.desc(), User.full_name.asc()).all()
+    else:
+        depts = db.query(Department).filter(Department.id == current_user.department_id).all()
+        users = (
+            db.query(User).filter(User.department_id == current_user.department_id)
+            .order_by(User.clearance_level.desc(), User.full_name.asc()).all()
+        )
     return {
         "departments": [
             {"id": d.id, "name": d.name, "slug": d.slug, "description": d.description}
@@ -53,6 +61,8 @@ def update_user_hierarchy_role(
         raise HTTPException(status_code=404, detail="User not found")
     if payload.role not in ROLE_HIERARCHY:
         raise HTTPException(status_code=400, detail="Invalid role")
+    if payload.department_id is not None and not db.query(Department).filter(Department.id == payload.department_id).first():
+        raise HTTPException(status_code=400, detail="Department not found")
 
     user.role = payload.role
     user.clearance_level = ROLE_CAPABILITIES[payload.role]["max_clearance"]
@@ -64,6 +74,7 @@ def update_user_hierarchy_role(
         user.is_active = payload.is_active
     db.commit()
     db.refresh(user)
+    index_employee(user)
 
     record_audit_log(
         db,
@@ -143,7 +154,7 @@ def update_integration_config(
 def ingest_integration_webhook(
     provider: str,
     payload: Dict[str, Any],
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["dept_manager", "executive"])),
     db: Session = Depends(get_db),
 ):
     """Scalable webhook endpoint: normalizes MS Teams/Meet, Google Meet, or Slack payloads into Company Memory."""
@@ -193,6 +204,7 @@ def ingest_integration_webhook(
             manager_domain="operations",
             sensitivity="internal",
             department_id=meeting.department_id,
+            extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
         )
         record_audit_log(
             db,

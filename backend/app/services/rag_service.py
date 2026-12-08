@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import threading
@@ -110,6 +111,22 @@ class QdrantRAGService:
                         distance=qmodels.Distance.COSINE,
                     ),
                 )
+            # Qdrant Cloud requires payload indexes for fields used in filtered
+            # deletes and searches. Ensure them for both new and existing collections.
+            if self.settings.QDRANT_MODE == "remote":
+                for field_name, field_schema in (
+                    ("source_type", qmodels.PayloadSchemaType.KEYWORD),
+                    ("source_id", qmodels.PayloadSchemaType.KEYWORD),
+                    ("manager_domain", qmodels.PayloadSchemaType.KEYWORD),
+                    ("clearance_required", qmodels.PayloadSchemaType.INTEGER),
+                    ("department_id", qmodels.PayloadSchemaType.INTEGER),
+                ):
+                    self._client.create_payload_index(
+                        collection_name=self.settings.QDRANT_COLLECTION,
+                        field_name=field_name,
+                        field_schema=field_schema,
+                        wait=True,
+                    )
             return self._client
 
     def _embed_text(self, text: str) -> List[float]:
@@ -212,6 +229,8 @@ class QdrantRAGService:
         user_role: str,
         user_clearance: int,
         user_department_id: Optional[int],
+        user_id: Optional[int] = None,
+        user_name: Optional[str] = None,
         manager_domains: Optional[List[str]] = None,
         limit: int = 8,
     ) -> List[Dict[str, Any]]:
@@ -258,8 +277,49 @@ class QdrantRAGService:
             doc_dept = payload.get("department_id", -1)
             domain = payload.get("manager_domain", "operations")
 
+            if payload.get("source_type") == "task" and user_role != "executive":
+                owner_id = payload.get("owner_id")
+                creator_id = payload.get("created_by_id")
+                dept_id = payload.get("department_id", -1)
+                is_department_lead = user_role in {"team_lead", "dept_manager"} and user_department_id is not None and dept_id == user_department_id
+                is_hr_scope = user_role == "hr_admin" and domain in {"hr", "legal"}
+                is_related_user = user_id is not None and user_id in {owner_id, creator_id}
+                if not is_related_user and not is_department_lead and not is_hr_scope:
+                    continue
+
+            if payload.get("source_type") == "meeting" and user_role != "executive":
+                dept_id = payload.get("department_id", -1)
+                participants = payload.get("participants", [])
+                if isinstance(participants, str):
+                    try:
+                        participants = json.loads(participants)
+                    except (TypeError, ValueError):
+                        participants = []
+                is_participant = user_name is not None and user_name in participants
+                is_department_scope = user_department_id is not None and dept_id == user_department_id and user_role in {
+                    "employee", "team_lead", "dept_manager", "hr_admin"
+                }
+                if payload.get("organizer_id") != user_id and not is_participant and not is_department_scope:
+                    continue
+
+            if payload.get("source_type") == "integration_event" and user_role != "executive":
+                if user_department_id is None or payload.get("department_id", -1) != user_department_id:
+                    continue
+
+            if payload.get("source_type") == "report" and user_role != "executive":
+                if payload.get("created_by_id") != user_id:
+                    continue
+
+            if payload.get("source_type") == "employee" and user_role not in {"executive", "hr_admin"}:
+                if user_department_id is None or payload.get("department_id", -1) != user_department_id:
+                    continue
+
             if user_role != "executive":
                 if req_clr > user_clearance:
+                    continue
+                if sens == "confidential" and user_role == "hr_admin" and domain not in {
+                    "hr", "legal", "documentation", "operations"
+                }:
                     continue
                 if sens == "department" and doc_dept != -1 and doc_dept != (user_department_id or -999):
                     if not (user_role == "hr_admin" and domain in {"hr", "legal"}):
@@ -306,3 +366,33 @@ def get_rag_service() -> QdrantRAGService:
     if _rag_instance is None:
         _rag_instance = QdrantRAGService()
     return _rag_instance
+
+
+def index_employee(user) -> int:
+    if not user.is_active:
+        get_rag_service().delete_source(source_type="employee", source_id=str(user.id))
+        return 0
+    department_name = user.department.name if user.department else "Company-wide"
+    text = f"{user.full_name}, {user.job_title}. Role: {user.role}. Department: {department_name}."
+    return get_rag_service().upsert_memory_item(
+        source_id=str(user.id),
+        source_type="employee",
+        title=user.full_name,
+        text=text,
+        manager_domain="hr",
+        sensitivity="internal",
+        department_id=user.department_id,
+        extra_metadata={"role": user.role, "job_title": user.job_title},
+    )
+
+
+def index_report(report) -> int:
+    return get_rag_service().upsert_memory_item(
+        source_id=str(report.id),
+        source_type="report",
+        title=report.title,
+        text=report.content_markdown,
+        manager_domain=report.manager_domain,
+        sensitivity="internal",
+        extra_metadata={"created_by_id": report.created_by_id, "report_type": report.report_type},
+    )

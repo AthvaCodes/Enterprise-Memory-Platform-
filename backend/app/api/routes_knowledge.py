@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,15 +16,18 @@ from app.core.database import get_db
 from app.core.security import (
     ROLE_CAPABILITIES,
     SENSITIVITY_LEVELS,
+    can_access_meeting,
+    can_access_report,
+    can_access_task,
     can_access_document,
     get_current_user,
     record_audit_log,
 )
-from app.models.db_models import Document, Meeting, Report, Task, User
+from app.models.db_models import Department, Document, Meeting, Report, Task, User
 from app.schemas.api_schemas import DocumentDraftRequest, ReportGenerateRequest
-from app.services.crew_agents import MANAGER_SPECS
+from app.services.crew_agents import MANAGER_SPECS, draft_document_content
 from app.services.document_service import extract_text_from_bytes, summarize_text
-from app.services.rag_service import get_rag_service
+from app.services.rag_service import get_rag_service, index_report
 
 router = APIRouter(tags=["Documents, Company Memory & Reports"])
 
@@ -102,6 +106,37 @@ def get_document_detail(
     return _doc_to_dict(doc, users_by_id, include_content=True)
 
 
+@router.get("/documents/{doc_id}/versions")
+def list_document_versions(
+    doc_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    if not can_access_document(current_user, doc):
+        raise HTTPException(status_code=403, detail="Insufficient clearance for this document")
+    all_docs = db.query(Document).all()
+    by_id = {item.id: item for item in all_docs}
+    root = doc
+    visited = set()
+    while root.parent_doc_id and root.parent_doc_id in by_id and root.id not in visited:
+        visited.add(root.id)
+        root = by_id[root.parent_doc_id]
+    chain_ids = {root.id}
+    changed = True
+    while changed:
+        changed = False
+        for item in all_docs:
+            if item.parent_doc_id in chain_ids and item.id not in chain_ids:
+                chain_ids.add(item.id)
+                changed = True
+    versions = [by_id[item_id] for item_id in chain_ids if can_access_document(current_user, by_id[item_id])]
+    versions.sort(key=lambda item: (item.version, item.created_at))
+    return [{"id": item.id, "title": item.title, "version": item.version, "created_at": item.created_at.isoformat()} for item in versions]
+
+
 @router.post("/documents/upload", status_code=201)
 async def upload_document(
     file: UploadFile = File(...),
@@ -120,6 +155,9 @@ async def upload_document(
         raise HTTPException(status_code=400, detail="Invalid sensitivity level")
     if SENSITIVITY_LEVELS[sensitivity] > current_user.clearance_level and current_user.role != "executive":
         raise HTTPException(status_code=403, detail="Cannot tag a document above your own clearance level")
+    caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
+    if manager_domain not in caps.get("allowed_managers", []):
+        raise HTTPException(status_code=403, detail="Your role cannot upload documents for this manager domain.")
 
     raw_bytes = await file.read()
     max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
@@ -134,13 +172,17 @@ async def upload_document(
 
     safe_disk_name = f"{uuid.uuid4().hex}_{orig_name}"
     dest_path = Path(settings.UPLOAD_DIR) / safe_disk_name
-    dest_path.write_bytes(raw_bytes)
 
     version = 1
     if parent_doc_id:
         parent = db.query(Document).filter(Document.id == parent_doc_id).first()
-        if parent:
-            version = parent.version + 1
+        if not parent:
+            raise HTTPException(status_code=404, detail="Parent document not found")
+        if not can_access_document(current_user, parent):
+            raise HTTPException(status_code=403, detail="You cannot create a version of this document.")
+        version = parent.version + 1
+
+    dest_path.write_bytes(raw_bytes)
 
     doc_title = title.strip() or Path(orig_name).stem.replace("_", " ").replace("-", " ").title()
     summary = summarize_text(content_text)
@@ -199,18 +241,25 @@ def draft_document_with_ai(
 ):
     """Generate a structured company document/template via Documentation or domain AI Manager."""
     domain = payload.manager_domain if payload.manager_domain in MANAGER_SPECS else "documentation"
-    manager_name = MANAGER_SPECS[domain]["name"]
-    content = (
-        f"# {payload.title.strip()}\n"
-        f"_Drafted by {manager_name} | Owner: {current_user.full_name} | Sensitivity: {payload.sensitivity}_\n\n"
-        f"## 1. Purpose & Scope\n{payload.prompt.strip()}\n\n"
-        "## 2. Standard Procedure & Responsibilities\n"
-        "- **Owner Accountability:** Assign clear task ownership and target due dates inside MEMORY.\n"
-        "- **Review Cadence:** Schedule recurring quarterly compliance & documentation review.\n"
-        "- **Cross-Team Alignment:** Sync key decisions from team meetings directly into Company Memory.\n\n"
-        "## 3. Approval & Audit Trail\n"
-        f"- Created in MEMORY Knowledge Hub (v1) under `{payload.sensitivity}` access classification.\n"
-    )
+    caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
+    sensitivity = payload.sensitivity if payload.sensitivity in SENSITIVITY_LEVELS else "internal"
+    if SENSITIVITY_LEVELS[sensitivity] > current_user.clearance_level and current_user.role != "executive":
+        raise HTTPException(status_code=403, detail="Cannot create a document above your clearance level.")
+    if domain not in caps.get("allowed_managers", []):
+        raise HTTPException(status_code=403, detail="Your role cannot create documents for this manager domain.")
+    if current_user.role != "executive" and payload.department_id not in {None, current_user.department_id}:
+        raise HTTPException(status_code=403, detail="You can only create documents in your department.")
+    if payload.department_id is not None and not db.query(Department).filter(Department.id == payload.department_id).first():
+        raise HTTPException(status_code=400, detail="Department not found.")
+    try:
+        content, generation_mode = draft_document_content(
+            title=payload.title,
+            prompt=payload.prompt,
+            manager_domain=domain,
+            user=current_user,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     doc = Document(
         title=payload.title.strip(),
         filename=f"{payload.title.lower().replace(' ', '_')}.md",
@@ -219,7 +268,7 @@ def draft_document_with_ai(
         category=payload.category,
         manager_domain=domain,
         department_id=payload.department_id or current_user.department_id,
-        sensitivity=payload.sensitivity if payload.sensitivity in SENSITIVITY_LEVELS else "internal",
+        sensitivity=sensitivity,
         version=1,
         summary=summarize_text(content),
         content_text=content,
@@ -238,14 +287,26 @@ def draft_document_with_ai(
         manager_domain=doc.manager_domain,
         sensitivity=doc.sensitivity,
         department_id=doc.department_id,
+        extra_metadata={"category": doc.category, "version": doc.version},
+    )
+    record_audit_log(
+        db,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        action="document_drafted",
+        resource_type="document",
+        resource_id=str(doc.id),
+        details={"manager_domain": domain, "generation_mode": generation_mode},
     )
     users_by_id = {u.id: u for u in db.query(User).all()}
-    return _doc_to_dict(doc, users_by_id, include_content=True)
+    result = _doc_to_dict(doc, users_by_id, include_content=True)
+    result["generation_mode"] = generation_mode
+    return result
 
 
 @router.get("/reports")
 def list_reports(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    reports = db.query(Report).order_by(Report.created_at.desc()).all()
+    reports = [r for r in db.query(Report).order_by(Report.created_at.desc()).all() if can_access_report(current_user, r)]
     return [
         {
             "id": r.id,
@@ -270,39 +331,57 @@ def generate_report(
     if not caps.get("can_generate_reports", False):
         raise HTTPException(status_code=403, detail="Generating management reports requires Team Lead or higher.")
 
-    tasks = db.query(Task).all()
-    meetings = db.query(Meeting).order_by(Meeting.scheduled_at.desc()).limit(5).all()
+    tasks = [t for t in db.query(Task).all() if can_access_task(current_user, t)]
+    meetings = [m for m in db.query(Meeting).order_by(Meeting.scheduled_at.desc()).all() if can_access_meeting(current_user, m)][:5]
     docs = [d for d in db.query(Document).all() if can_access_document(current_user, d)]
 
     done_count = sum(1 for t in tasks if t.status == "done")
     open_count = sum(1 for t in tasks if t.status in {"todo", "in_progress"})
     blocked_count = sum(1 for t in tasks if t.status == "blocked")
 
-    domain_map = {"hr": "hr", "project": "technology", "management": "operations", "weekly": "operations", "daily": "operations"}
+    domain_map = {"hr": "hr", "project": "technology", "management": "operations", "weekly": "operations", "daily": "operations", "meeting": "operations", "task": "operations"}
     domain = domain_map.get(payload.report_type, "operations")
+    if domain not in ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"]).get("allowed_managers", []):
+        raise HTTPException(status_code=403, detail="Your role cannot generate reports for this manager domain.")
     agent_name = MANAGER_SPECS[domain]["name"]
     title = payload.title or f"{payload.report_type.title()} Executive Report — {datetime.now(timezone.utc).strftime('%b %d, %Y')}"
 
+    relevant_tasks = [t for t in tasks if payload.report_type != "project" or t.manager_domain == "technology"]
+    relevant_meetings = meetings
+    relevant_docs = docs
+    if payload.report_type == "hr":
+        relevant_tasks = [t for t in tasks if t.manager_domain == "hr"]
+        relevant_meetings = [m for m in meetings if m.department_id == current_user.department_id or current_user.role == "executive"]
+        relevant_docs = [d for d in docs if d.manager_domain == "hr"]
+    elif payload.report_type == "meeting":
+        relevant_tasks = []
+        relevant_docs = []
+    elif payload.report_type == "task":
+        relevant_meetings = []
+        relevant_docs = []
+    elif payload.report_type == "project":
+        relevant_docs = [d for d in docs if d.manager_domain == "technology"]
+
     open_lines = "\n".join(
         f"- **[{t.priority.upper()}] {t.title}** (`{t.status}`, {t.manager_domain})"
-        for t in tasks if t.status != "done"
-    )[:1200] or "- All tracked tasks are completed."
-
+        for t in relevant_tasks if t.status != "done"
+    )[:3000] or "- No open tasks in this report scope."
     meeting_lines = "\n".join(
-        f"- **{m.title}** ({m.status}): {m.summary or m.agenda[:100]}"
-        for m in meetings
-    ) or "- No meetings recorded yet."
-
+        f"- **{m.title}** ({m.status}): {m.summary or m.agenda[:160]}"
+        + (f"\n  Decisions: {', '.join(json.loads(m.decisions_json or '[]'))}" if m.decisions_json else "")
+        + (f"\n  Actions: {', '.join(json.loads(m.action_items_json or '[]'))}" if m.action_items_json else "")
+        for m in relevant_meetings
+    ) or "- No meetings recorded in this report scope."
     md = (
         f"# {title}\n"
-        f"**Generated by:** {agent_name} (CrewAI) | **Requested by:** {current_user.full_name} (`{current_user.role}`)\n\n"
-        f"## Executive Snapshot\n"
-        f"- **Completed Tasks:** {done_count}\n"
-        f"- **Active / Pending Tasks:** {open_count}\n"
-        f"- **Blocked Items:** {blocked_count}\n"
-        f"- **Indexed Memory Documents (within clearance):** {len(docs)}\n\n"
+        f"**Generated by:** {agent_name} | **Requested by:** {current_user.full_name} (`{current_user.role}`)\n\n"
+        f"## {payload.report_type.title()} Snapshot\n"
+        f"- **Completed tasks:** {sum(1 for t in relevant_tasks if t.status == 'done')}\n"
+        f"- **Active / pending tasks:** {sum(1 for t in relevant_tasks if t.status in {'todo', 'in_progress'})}\n"
+        f"- **Blocked items:** {sum(1 for t in relevant_tasks if t.status == 'blocked')}\n"
+        f"- **Accessible documents in scope:** {len(relevant_docs)}\n\n"
         f"## Pending & Priority Work\n{open_lines}\n\n"
-        f"## Recent Meeting Decisions & Syncs\n{meeting_lines}\n"
+        f"## Meeting Notes, Decisions & Actions\n{meeting_lines}\n"
     )
     if payload.focus_topic:
         md += f"\n## Focus Area: {payload.focus_topic}\nSynthesized against Qdrant vector memory with RBAC clearance enforcement.\n"
@@ -318,6 +397,7 @@ def generate_report(
     db.add(report)
     db.commit()
     db.refresh(report)
+    index_report(report)
 
     record_audit_log(
         db,

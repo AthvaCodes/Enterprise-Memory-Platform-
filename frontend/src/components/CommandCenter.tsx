@@ -15,6 +15,7 @@ interface CommandCenterProps {
   latestResponse: AIQueryResponse | null;
   recentQueries?: Array<{ id: number; query: string }>;
   isQuerying: boolean;
+  queryError?: string | null;
   onSubmitQuery: (query: string, executeActions: boolean) => Promise<void>;
 }
 
@@ -32,6 +33,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   latestResponse,
   recentQueries = [],
   isQuerying,
+  queryError,
   onSubmitQuery,
 }) => {
   const [query, setQuery] = useState('');
@@ -114,6 +116,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         </form>
       </div>
 
+      {queryError && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+          Ask MEMORY failed: {queryError}
+        </div>
+      )}
+
       {/* User-Friendly AI Response (no exposed agents, no raw citations) */}
       {latestResponse ? (
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 md:p-7 space-y-5">
@@ -129,10 +137,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                 </div>
               </div>
             </div>
-            <span className="flex items-center gap-1 text-[11px] text-slate-400">
-              <Clock className="w-3 h-3" />
-              {latestResponse.execution_ms} ms
-            </span>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+              <span>Mode: {latestResponse.execution_mode}</span>
+              <span className="flex items-center gap-1">
+                <Clock className="w-3 h-3" />
+                {latestResponse.execution_ms} ms
+              </span>
+            </div>
           </div>
 
           {latestResponse.actions_taken.length > 0 && (
