@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckSquare,
   Calendar,
@@ -11,9 +11,13 @@ import {
   CheckCircle2,
   Check,
   Clock,
+  Trash2,
+  Pencil,
+  Search,
 } from 'lucide-react';
 import { api } from '../api';
 import { MeetingItem, TaskItem, User } from '../types';
+import { formatISTDate, formatISTDateTime, formatMeetingTimeIST, fromDatetimeLocalIST, toDatetimeLocalIST } from '../utils/time';
 
 const STATUS_META: Record<
   TaskItem['status'],
@@ -185,14 +189,15 @@ export const DailyOperationsView: React.FC<{
             </h3>
             <div className="space-y-2.5">
               {meetings.map((m: MeetingItem) => (
-                <div key={m.id} className="p-3 rounded-xl border border-slate-100 bg-slate-50/70">
+                <div key={m.id} className="p-3 rounded-xl border border-slate-100 bg-slate-50/70 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-900">{m.title}</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
-                      {m.platform.replace('_', ' ')}
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 shrink-0">
+                      <Clock className="w-2.5 h-2.5" />
+                      {formatMeetingTimeIST(m.scheduled_at)}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-500 mt-1 line-clamp-2">{m.summary || m.agenda}</p>
+                  <div className="text-[11px] text-slate-500 capitalize">{m.platform.replace('_', ' ')}</div>
                 </div>
               ))}
             </div>
@@ -230,8 +235,9 @@ export const TasksView: React.FC<{
   tasks: TaskItem[];
   user: User;
   members: User[];
+  requestedTaskId?: number | null;
   onRefresh: () => void;
-}> = ({ tasks, user, members, onRefresh }) => {
+}> = ({ tasks, user, members, requestedTaskId, onRefresh }) => {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState('medium');
@@ -241,6 +247,10 @@ export const TasksView: React.FC<{
   const [repeatWeekly, setRepeatWeekly] = useState(false);
   const [dependencies, setDependencies] = useState<number[]>([]);
   const [filterStatus, setFilterStatus] = useState<string>('all');
+  const [taskSearch, setTaskSearch] = useState('');
+  const [domainFilter, setDomainFilter] = useState('all');
+  const [deadlineFilter, setDeadlineFilter] = useState('all');
+  const [showAdvancedTask, setShowAdvancedTask] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [expandedTask, setExpandedTask] = useState<number | null>(null);
@@ -307,6 +317,14 @@ export const TasksView: React.FC<{
     }
   };
 
+  useEffect(() => {
+    if (!requestedTaskId) return;
+    setExpandedTask(requestedTaskId);
+    Promise.all([api.taskComments(requestedTaskId), api.taskHistory(requestedTaskId)])
+      .then(([taskComments, taskHistory]) => { setComments(taskComments); setHistory(taskHistory); })
+      .catch((e: any) => setErr(e.message));
+  }, [requestedTaskId]);
+
   const submitComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!expandedTask || !commentDraft.trim()) return;
@@ -327,7 +345,16 @@ export const TasksView: React.FC<{
     await changeStatus(t.id, nextStatus);
   };
 
-  const visible = filterStatus === 'all' ? tasks : tasks.filter((t) => t.status === filterStatus);
+  const visible = tasks.filter((task) => {
+    const matchesStatus = filterStatus === 'all' || task.status === filterStatus;
+    const matchesDomain = domainFilter === 'all' || task.manager_domain === domainFilter;
+    const search = taskSearch.trim().toLowerCase();
+    const matchesSearch = !search || [task.title, task.description, task.owner_name, task.priority].some((value) => value.toLowerCase().includes(search));
+    const due = task.due_date ? new Date(task.due_date).getTime() : null;
+    const now = Date.now();
+    const matchesDeadline = deadlineFilter === 'all' || (deadlineFilter === 'overdue' && due !== null && due < now && task.status !== 'done') || (deadlineFilter === '7days' && due !== null && due >= now && due <= now + 7 * 86400000);
+    return matchesStatus && matchesDomain && matchesSearch && matchesDeadline;
+  });
 
   const counts = {
     all: tasks.length,
@@ -347,8 +374,8 @@ export const TasksView: React.FC<{
           </p>
         </div>
 
-        {/* Friendly Filter Pills */}
-        <div className="flex flex-wrap gap-1.5">
+        {/* Friendly Rounded Filter Pills */}
+        <div className="flex flex-wrap gap-2">
           {[
             { key: 'all', label: `All (${counts.all})` },
             { key: 'todo', label: `Pending (${counts.todo})` },
@@ -359,9 +386,9 @@ export const TasksView: React.FC<{
             <button
               key={tab.key}
               onClick={() => setFilterStatus(tab.key)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+              className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition ${
                 filterStatus === tab.key
-                  ? 'bg-slate-900 text-white'
+                  ? 'bg-slate-900 text-white shadow-sm'
                   : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
               }`}
             >
@@ -371,78 +398,105 @@ export const TasksView: React.FC<{
         </div>
       </div>
 
+      <div className="flex flex-wrap gap-2">
+        <label className="relative min-w-56 flex-1">
+          <Search className="absolute left-3 top-2.5 w-3.5 h-3.5 text-slate-400" />
+          <input value={taskSearch} onChange={(e) => setTaskSearch(e.target.value)} placeholder="Search tasks, owners, priority..." className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-xs" />
+        </label>
+        <select value={domainFilter} onChange={(e) => setDomainFilter(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+          <option value="all">All teams</option>
+          {allowedDomains.map((item) => <option key={item} value={item}>{TEAM_LABELS[item] || item}</option>)}
+        </select>
+        <select value={deadlineFilter} onChange={(e) => setDeadlineFilter(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs">
+          <option value="all">Any due date</option>
+          <option value="overdue">Overdue</option>
+          <option value="7days">Due in 7 days</option>
+        </select>
+      </div>
+
       {err && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">{err}</div>}
 
-      {/* Quick Create Task */}
+      {/* Clean Quick Create Task */}
       <form
         onSubmit={handleCreate}
-        className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+        className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm space-y-3"
       >
-        <div className="md:col-span-4">
-          <label className="block text-[11px] font-medium text-slate-600 mb-1">New Task or Follow-Up</label>
-          <input
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            required
-            placeholder="e.g., Follow up on vendor security form"
-            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-indigo-400"
-          />
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div className="md:col-span-5">
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">New Task or Follow-Up</label>
+            <input
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              required
+              placeholder="e.g., Follow up on vendor security form"
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-indigo-400"
+            />
+          </div>
+          <div className="md:col-span-3">
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">Team</label>
+            <select
+              value={domain}
+              onChange={(e) => setDomain(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+            >
+              {allowedDomains.map((value) => <option key={value} value={value}>{TEAM_LABELS[value] || value}</option>)}
+            </select>
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">Priority</label>
+            <select
+              value={priority}
+              onChange={(e) => setPriority(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+            >
+              <option value="low">Low</option>
+              <option value="medium">Normal</option>
+              <option value="high">High</option>
+              <option value="urgent">Urgent</option>
+            </select>
+          </div>
+          <div className="md:col-span-2">
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full py-2.5 px-4 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition"
+            >
+              <Plus className="w-4 h-4" />
+              Add Task
+            </button>
+          </div>
         </div>
-        <div className="md:col-span-3">
-          <label className="block text-[11px] font-medium text-slate-600 mb-1">Details</label>
-          <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional description" className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm" />
-        </div>
-        <div className="md:col-span-2">
-          <label className="block text-[11px] font-medium text-slate-600 mb-1">Team</label>
-          <select
-            value={domain}
-            onChange={(e) => setDomain(e.target.value)}
-            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
-          >
-            {allowedDomains.map((value) => <option key={value} value={value}>{TEAM_LABELS[value] || value}</option>)}
-          </select>
-        </div>
-        <div className="md:col-span-2">
-          <label className="block text-[11px] font-medium text-slate-600 mb-1">Priority</label>
-          <select
-            value={priority}
-            onChange={(e) => setPriority(e.target.value)}
-            className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
-          >
-            <option value="low">Low</option>
-            <option value="medium">Normal</option>
-            <option value="high">High</option>
-            <option value="urgent">Urgent</option>
-          </select>
-        </div>
-        <div className="md:col-span-3">
-          <label className="block text-[11px] font-medium text-slate-600 mb-1">Assign to</label>
-          <select value={ownerId} onChange={(e) => setOwnerId(e.target.value)} disabled={!user.capabilities.can_assign_others} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white">
-            {assignableMembers.map((member) => <option key={member.id} value={member.id}>{member.full_name}</option>)}
-          </select>
-        </div>
-        <div className="md:col-span-3">
-          <label className="block text-[11px] font-medium text-slate-600 mb-1">Due date</label>
-          <input type="datetime-local" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm" />
-        </div>
-        <div className="md:col-span-3">
-          <label className="block text-[11px] font-medium text-slate-600 mb-1">Depends on</label>
-          <select multiple value={dependencies.map(String)} onChange={(e) => setDependencies(Array.from(e.currentTarget.selectedOptions, (option) => Number(option.value)))} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white h-20">
-            {tasks.filter((task) => task.status !== 'done').map((task) => <option key={task.id} value={task.id}>#{task.id} {task.title}</option>)}
-          </select>
-        </div>
-        <label className="md:col-span-2 flex items-center gap-2 text-xs text-slate-600 pb-2">
-          <input type="checkbox" checked={repeatWeekly} onChange={(e) => setRepeatWeekly(e.target.checked)} /> Repeat weekly
-        </label>
-        <div className="md:col-span-2">
+
+        <div>
           <button
-            type="submit"
-            disabled={busy}
-            className="w-full py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-1.5"
+            type="button"
+            onClick={() => setShowAdvancedTask((v) => !v)}
+            className="text-[11px] text-slate-500 hover:text-slate-800"
           >
-            <Plus className="w-4 h-4" />
-            Add Task
+            {showAdvancedTask ? 'Hide extra options' : '+ More options (assignee, due date, notes)'}
           </button>
+
+          {showAdvancedTask && (
+            <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+              <div className="md:col-span-4">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">Details</label>
+                <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional notes" className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+              </div>
+              <div className="md:col-span-3">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">Assign to</label>
+                <select value={ownerId} onChange={(e) => setOwnerId(e.target.value)} disabled={!user.capabilities.can_assign_others} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white">
+                  {assignableMembers.map((member) => <option key={member.id} value={member.id}>{member.full_name}</option>)}
+                </select>
+              </div>
+              <div className="md:col-span-3">
+                <label className="block text-[11px] font-medium text-slate-600 mb-1">Due date (IST)</label>
+                <input type="datetime-local" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+              </div>
+              <label className="md:col-span-2 flex items-center gap-2 text-xs text-slate-600 pb-2">
+                <input type="checkbox" checked={repeatWeekly} onChange={(e) => setRepeatWeekly(e.target.checked)} /> Repeat weekly
+              </label>
+            </div>
+          )}
         </div>
       </form>
 
@@ -503,12 +557,12 @@ export const TasksView: React.FC<{
                     </div>
                     <p className="text-xs text-slate-500">
                       {t.owner_name}
-                      {t.due_date ? ` • Due ${new Date(t.due_date).toLocaleDateString()}` : ''}
+                      {t.due_date ? ` • Due ${formatISTDate(t.due_date)}` : ''}
                     </p>
                   </div>
                 </div>
 
-                {/* User-Friendly Status Checkboxes / Selector Pills */}
+                {/* User-Friendly Rounded Status Checkboxes / Selector Pills */}
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0 pl-8 sm:pl-0">
                   {(
                     [
@@ -525,14 +579,14 @@ export const TasksView: React.FC<{
                         type="button"
                         disabled={!editable}
                         onClick={() => changeStatus(t.id, opt.key)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition ${
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11px] font-medium transition ${
                           active
                             ? meta.pillClass + ' ring-1 ring-slate-900/10 shadow-xs'
                             : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-800'
                         }`}
                       >
                         <span
-                          className={`w-3 h-3 rounded border flex items-center justify-center ${
+                          className={`w-3 h-3 rounded-full border flex items-center justify-center ${
                             active
                               ? 'border-current bg-white/80'
                               : 'border-slate-300 bg-white'
@@ -545,7 +599,7 @@ export const TasksView: React.FC<{
                     );
                   })}
                 </div>
-                <button type="button" onClick={() => showTaskDetails(t.id)} className="text-[11px] font-medium text-indigo-700 hover:underline shrink-0">
+                <button type="button" onClick={() => showTaskDetails(t.id)} className="px-3 py-1 rounded-full border border-slate-200 hover:bg-slate-50 text-[11px] font-medium text-indigo-700 shrink-0">
                   {expandedTask === t.id ? 'Hide details' : 'Details'}
                 </button>
               </div>
@@ -592,40 +646,128 @@ export const TasksView: React.FC<{
 /* -------------------- MEETINGS & NOTES CAPTURE -------------------- */
 export const MeetingsView: React.FC<{
   user: User;
-  members: User[];
+  members?: User[];
   meetings: MeetingItem[];
+  requestedMeetingId?: number | null;
+  onOpenTask?: (id: number) => void;
   onRefresh: () => void;
-}> = ({ user, members, meetings, onRefresh }) => {
+}> = ({ user, members, meetings, requestedMeetingId, onOpenTask, onRefresh }) => {
   const [title, setTitle] = useState('');
   const [agenda, setAgenda] = useState('');
   const [platform, setPlatform] = useState('google_meet');
   const [scheduledAt, setScheduledAt] = useState('');
-  const [duration, setDuration] = useState('30');
-  const [repeatWeekly, setRepeatWeekly] = useState(false);
-  const [participants, setParticipants] = useState<string[]>([]);
+  const [meetingDuration, setMeetingDuration] = useState('30');
+  const [meetingRecurrence, setMeetingRecurrence] = useState('');
+  const [meetingParticipants, setMeetingParticipants] = useState<string[]>([]);
+  const [showMoreOptions, setShowMoreOptions] = useState(false);
+  const [showTranscriptBox, setShowTranscriptBox] = useState(false);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingItem | null>(meetings[0] || null);
-  const [rawNotes, setRawNotes] = useState('');
-  const [transcript, setTranscript] = useState('');
+  const [rawNotes, setRawNotes] = useState(meetings[0]?.raw_notes || '');
+  const [transcript, setTranscript] = useState(meetings[0]?.transcript || '');
+  const [editingTime, setEditingTime] = useState(false);
+  const [editScheduledAt, setEditScheduledAt] = useState('');
+  const [editDuration, setEditDuration] = useState('30');
   const [captureResult, setCaptureResult] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [createdFollowUps, setCreatedFollowUps] = useState<TaskItem[]>([]);
+  const [meetingSearch, setMeetingSearch] = useState('');
+  const [meetingStatusFilter, setMeetingStatusFilter] = useState('all');
+
+  useEffect(() => {
+    if (!requestedMeetingId) return;
+    const meeting = meetings.find((item) => item.id === requestedMeetingId);
+    if (!meeting) return;
+    setSelectedMeeting(meeting);
+    setRawNotes(meeting.raw_notes || '');
+    setTranscript(meeting.transcript || '');
+  }, [meetings, requestedMeetingId]);
+
+  const visibleMeetings = meetings.filter((meeting) => {
+    const query = meetingSearch.trim().toLowerCase();
+    const matchesText = !query || [meeting.title, meeting.agenda, meeting.summary, ...meeting.participants].some((value) => value.toLowerCase().includes(query));
+    const matchesStatus = meetingStatusFilter === 'all' || meeting.status === meetingStatusFilter;
+    return matchesText && matchesStatus;
+  });
+
+  const openTimeEditor = (m: MeetingItem) => {
+    setEditScheduledAt(toDatetimeLocalIST(m.scheduled_at));
+    setEditDuration(String(m.duration_minutes || 30));
+    setEditingTime(true);
+  };
+
+  const handleSaveTiming = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedMeeting || !editScheduledAt) return;
+    setErr(null);
+    try {
+      const updated = await api.updateMeeting(selectedMeeting.id, {
+        scheduled_at: fromDatetimeLocalIST(editScheduledAt),
+        duration_minutes: Number(editDuration) || 30,
+      });
+      setSelectedMeeting(updated);
+      setEditingTime(false);
+      setCaptureResult('Meeting timing updated.');
+      await onRefresh();
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  };
+
+  const handleDeleteMeeting = async (meetingId: number) => {
+    setErr(null);
+    try {
+      await api.deleteMeeting(meetingId);
+      if (selectedMeeting?.id === meetingId) {
+        const remaining = meetings.filter((m) => m.id !== meetingId);
+        setSelectedMeeting(remaining[0] || null);
+        setRawNotes(remaining[0]?.raw_notes || '');
+        setTranscript(remaining[0]?.transcript || '');
+      }
+      setCaptureResult('Meeting deleted.');
+      await onRefresh();
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  };
+
+  const handleRedactMeetingNotes = async (meeting: MeetingItem) => {
+    if (!window.confirm(`Permanently remove notes and transcript for “${meeting.title}”? The meeting schedule and follow-up tasks will remain.`)) return;
+    setErr(null);
+    try {
+      const updated = await api.redactMeetingNotes(meeting.id);
+      setSelectedMeeting(updated);
+      setRawNotes('');
+      setTranscript('');
+      setCaptureResult('Meeting notes and transcript were removed. Follow-up tasks remain.');
+      await onRefresh();
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  };
 
   const handleSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
     try {
       const m = await api.createMeeting({
-        title, agenda, platform,
-        scheduled_at: scheduledAt ? new Date(scheduledAt).toISOString() : null,
-        duration_minutes: Number(duration),
-        is_recurring: repeatWeekly,
-        recurrence_rule: repeatWeekly ? 'FREQ=WEEKLY' : '',
-        participants,
+        title,
+        agenda,
+        platform,
+        duration_minutes: Number(meetingDuration) || 30,
+        is_recurring: Boolean(meetingRecurrence),
+        recurrence_rule: meetingRecurrence,
+        participants: meetingParticipants,
+        scheduled_at: scheduledAt ? fromDatetimeLocalIST(scheduledAt) : null,
       });
       setTitle('');
       setAgenda('');
       setScheduledAt('');
-      setParticipants([]);
+      setMeetingRecurrence('');
+      setMeetingParticipants([]);
+      setCaptureResult(meetingRecurrence ? `Created the next 12 ${meetingRecurrence === 'FREQ=WEEKLY' ? 'weekly' : 'monthly'} meeting occurrences.` : 'Meeting scheduled.');
       setSelectedMeeting(m);
+      setRawNotes(m.raw_notes || '');
+      setTranscript(m.transcript || '');
       await onRefresh();
     } catch (e: any) {
       setErr(e.message);
@@ -645,8 +787,9 @@ export const MeetingsView: React.FC<{
       });
       setSelectedMeeting(res.meeting);
       setCaptureResult(
-        `Saved notes! Extracted ${res.meeting.decisions.length} decision(s) and added ${res.created_tasks.length} follow-up task(s).`
+        `Notes saved! Added ${res.created_tasks.length} follow-up task(s).`
       );
+      setCreatedFollowUps(res.created_tasks || []);
       await onRefresh();
     } catch (e: any) {
       setErr(e.message);
@@ -659,7 +802,8 @@ export const MeetingsView: React.FC<{
     try {
       const res = await api.uploadMeetingTranscript(selectedMeeting.id, e.target.files[0]);
       setSelectedMeeting(res.meeting);
-      setCaptureResult(`Uploaded transcript! Extracted ${res.meeting.decisions.length} decision(s) and ${res.created_tasks.length} task(s).`);
+      setCaptureResult(`Transcript uploaded! Added ${res.created_tasks.length} follow-up task(s).`);
+      setCreatedFollowUps(res.created_tasks || []);
       await onRefresh();
     } catch (e: any) {
       setErr(e.message);
@@ -671,9 +815,9 @@ export const MeetingsView: React.FC<{
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-xl font-semibold text-slate-900">Meetings &amp; Call Notes</h2>
+        <h2 className="text-xl font-semibold text-slate-900">Meetings</h2>
         <p className="text-xs text-slate-500">
-          Schedule meetings, capture notes or transcripts, and automatically turn action items into tasks.
+          Schedule meetings and jot down quick notes or action items.
         </p>
       </div>
 
@@ -684,126 +828,220 @@ export const MeetingsView: React.FC<{
           {captureResult}
         </div>
       )}
+      {createdFollowUps.length > 0 && <div className="rounded-xl border border-teal-200 bg-teal-50 p-3 space-y-2">
+        <div className="text-xs font-semibold text-teal-900">Follow-up tasks from this meeting</div>
+        {createdFollowUps.map((task) => <div key={task.id} className="flex items-center justify-between gap-2 text-xs text-teal-900"><span>{task.title}</span><button onClick={() => onOpenTask?.(task.id)} className="font-semibold underline">Open task</button></div>)}
+      </div>}
 
-      {/* Schedule Form */}
+      {/* Clean Compact Schedule Bar */}
       {user.capabilities.can_schedule_meetings && (
         <form
           onSubmit={handleSchedule}
-          className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+          className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-sm space-y-3"
         >
-          <div className="md:col-span-3">
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Meeting Title</label>
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              required
-              placeholder="e.g., Sprint Review & Client Call"
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-            />
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-4">
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">Title</label>
+              <input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                required
+                placeholder="e.g., Weekly Team Standup"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">Date &amp; Time (IST)</label>
+              <input
+                type="datetime-local"
+                value={scheduledAt}
+                onChange={(e) => setScheduledAt(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <label className="block text-[11px] font-medium text-slate-600 mb-1">Platform</label>
+              <select
+                value={platform}
+                onChange={(e) => setPlatform(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+              >
+                <option value="google_meet">Google Meet</option>
+                <option value="ms_teams">Microsoft Teams</option>
+                <option value="internal">Internal Room</option>
+              </select>
+            </div>
+            <div className="md:col-span-2">
+              <button
+                type="submit"
+                className="w-full py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-1.5"
+              >
+                <Video className="w-3.5 h-3.5" />
+                Schedule
+              </button>
+            </div>
           </div>
-          <div className="md:col-span-3">
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Agenda</label>
-            <input
-              value={agenda}
-              onChange={(e) => setAgenda(e.target.value)}
-              placeholder="Topics to cover..."
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm"
-            />
-          </div>
-          <div className="md:col-span-2">
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Platform</label>
-            <select
-              value={platform}
-              onChange={(e) => setPlatform(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
-            >
-              <option value="google_meet">Google Meet</option>
-              <option value="ms_teams">Microsoft Teams</option>
-              <option value="internal">Internal Room</option>
-            </select>
-          </div>
-          <div className="md:col-span-2">
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Date &amp; time</label>
-            <input type="datetime-local" value={scheduledAt} onChange={(e) => setScheduledAt(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
-          </div>
-          <div className="md:col-span-2">
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Duration (minutes)</label>
-            <input type="number" min="1" max="600" value={duration} onChange={(e) => setDuration(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
-          </div>
-          <div className="md:col-span-3">
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Participants</label>
-            <select multiple value={participants} onChange={(e) => setParticipants(Array.from(e.currentTarget.selectedOptions, (option) => option.value))} className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white h-20">
-              {members.filter((member) => user.role === 'executive' || member.department_id === user.department_id).map((member) => <option key={member.id} value={member.full_name}>{member.full_name}</option>)}
-            </select>
-          </div>
-          <label className="md:col-span-2 flex items-center gap-2 text-xs text-slate-600 pb-2">
-            <input type="checkbox" checked={repeatWeekly} onChange={(e) => setRepeatWeekly(e.target.checked)} /> Repeat weekly
-          </label>
-          <div className="md:col-span-2">
+
+          <div>
             <button
-              type="submit"
-              className="w-full py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center justify-center gap-1.5"
+              type="button"
+              onClick={() => setShowMoreOptions((v) => !v)}
+              className="text-[11px] text-slate-500 hover:text-slate-800"
             >
-              <Video className="w-3.5 h-3.5" />
-              Schedule
+              {showMoreOptions ? 'Hide agenda' : '+ Add agenda (optional)'}
             </button>
+            {showMoreOptions && (
+              <div className="mt-2 grid grid-cols-1 md:grid-cols-3 gap-2">
+                <input value={agenda} onChange={(e) => setAgenda(e.target.value)} placeholder="Short meeting agenda..." className="md:col-span-2 w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+                <label className="flex items-center gap-2 text-xs text-slate-600">Duration
+                  <input type="number" min="5" max="600" value={meetingDuration} onChange={(e) => setMeetingDuration(e.target.value)} aria-label="Duration in minutes" className="w-20 px-3 py-2 rounded-xl border border-slate-200 text-xs" /> min
+                </label>
+                <select value={meetingRecurrence} onChange={(e) => setMeetingRecurrence(e.target.value)} aria-label="Repeat meeting" className="md:col-span-2 w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white">
+                  <option value="">Does not repeat</option>
+                  <option value="FREQ=WEEKLY">Repeat weekly</option>
+                  <option value="FREQ=MONTHLY">Repeat monthly</option>
+                </select>
+                {members && <select multiple value={meetingParticipants} onChange={(e) => setMeetingParticipants(Array.from(e.currentTarget.selectedOptions, (option) => option.value))} aria-label="Meeting participants" className="md:col-span-3 h-20 w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white">
+                  {members.filter((member) => user.role === 'executive' || member.department_id === user.department_id).map((member) => <option key={member.id} value={member.full_name}>{member.full_name}</option>)}
+                </select>}
+              </div>
+            )}
           </div>
         </form>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Clean Left Meeting List with Highlighted Times */}
         <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200/80 shadow-sm divide-y divide-slate-100">
-          {meetings.map((m) => (
-            <div key={m.id} className={`p-4 transition ${selectedMeeting?.id === m.id ? 'bg-indigo-50/50' : 'hover:bg-slate-50'}`}>
-            <button type="button" onClick={() => {
-              setSelectedMeeting(m);
-              setRawNotes(m.raw_notes || '');
-              setTranscript(m.transcript || '');
-            }} className="w-full text-left">
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <span className="text-sm font-semibold text-slate-900 truncate">{m.title}</span>
-                <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
-                  {m.platform.replace('_', ' ')}
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 line-clamp-2">{m.summary || m.agenda}</p>
-            </button>
-            <div className="flex items-center justify-between mt-2">
-              <span className="text-[10px] text-slate-400">{new Date(m.scheduled_at).toLocaleString()} · {m.duration_minutes} min{m.is_recurring ? ' · Recurring' : ''} · {m.status}</span>
-              {user.capabilities.can_schedule_meetings && m.status === 'scheduled' && <button type="button" onClick={async () => {
-                try { const updated = await api.updateMeeting(m.id, { status: 'cancelled' }); if (selectedMeeting?.id === m.id) setSelectedMeeting(updated); await onRefresh(); }
-                catch (e: any) { setErr(e.message); }
-              }} className="text-[10px] text-rose-600 hover:underline">Cancel</button>}
-            </div>
+          <div className="p-3 flex gap-2">
+            <label className="relative flex-1"><Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" /><input value={meetingSearch} onChange={(e) => setMeetingSearch(e.target.value)} placeholder="Search meetings and participants" className="w-full rounded-lg border border-slate-200 py-2 pl-8 pr-2 text-xs" /></label>
+            <select value={meetingStatusFilter} onChange={(e) => setMeetingStatusFilter(e.target.value)} className="rounded-lg border border-slate-200 bg-white px-2 text-xs"><option value="all">All</option><option value="scheduled">Scheduled</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select>
+          </div>
+          {visibleMeetings.length === 0 && <p className="p-4 text-xs text-slate-500">No meetings match these filters.</p>}
+          {visibleMeetings.map((m) => (
+            <div
+              key={m.id}
+              className={`p-4 transition ${
+                selectedMeeting?.id === m.id ? 'bg-indigo-50/50' : 'hover:bg-slate-50'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedMeeting(m);
+                  setRawNotes(m.raw_notes || '');
+                  setTranscript(m.transcript || '');
+                  setCaptureResult(null);
+                }}
+                className="w-full text-left space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-slate-900 truncate">{m.title}</span>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-medium capitalize shrink-0">
+                    {m.platform.replace('_', ' ')}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    <Clock className="w-3.5 h-3.5" />
+                    {formatMeetingTimeIST(m.scheduled_at)}
+                  </span>
+                  <span className="text-[11px] text-slate-400 capitalize">{m.status}</span>
+                </div>
+              </button>
             </div>
           ))}
         </div>
 
+        {/* Clean Right Notes Panel */}
         <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200/80 shadow-sm p-6 space-y-4">
           {selectedMeeting ? (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
-                <div>
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+                <div className="space-y-1.5">
                   <h3 className="text-base font-semibold text-slate-900">{selectedMeeting.title}</h3>
-                  <p className="text-xs text-slate-500">
-                    Organizer: {selectedMeeting.organizer_name}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                      <Clock className="w-3.5 h-3.5" />
+                      {formatMeetingTimeIST(selectedMeeting.scheduled_at)}
+                    </span>
+                    <span className="text-xs text-slate-500">
+                      {selectedMeeting.duration_minutes} min &bull; {selectedMeeting.organizer_name}
+                    </span>
+                  </div>
                 </div>
-                <label className="cursor-pointer px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1.5">
-                  <Upload className="w-3.5 h-3.5" />
-                  Upload Transcript (.txt/.vtt/.docx)
-                  <input
-                    type="file"
-                    accept=".txt,.vtt,.srt,.md,.docx,.pdf"
-                    onChange={handleTranscriptFile}
-                    className="hidden"
-                  />
-                </label>
+                <div className="flex flex-wrap items-center gap-2">
+                  {user.capabilities.can_schedule_meetings && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openTimeEditor(selectedMeeting)}
+                        className="px-3 py-1.5 rounded-full border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1.5"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        Change Time
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteMeeting(selectedMeeting.id)}
+                        className="px-3 py-1.5 rounded-full border border-rose-200 hover:bg-rose-50 text-xs font-medium text-rose-600 flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Delete occurrence
+                      </button>
+                      {(selectedMeeting.raw_notes || selectedMeeting.transcript) && <button type="button" onClick={() => void handleRedactMeetingNotes(selectedMeeting)} className="px-3 py-1.5 rounded-full border border-amber-200 hover:bg-amber-50 text-xs font-medium text-amber-700">Redact notes</button>}
+                    </>
+                  )}
+                  <label className="cursor-pointer px-3 py-1.5 rounded-full border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1.5">
+                    <Upload className="w-3.5 h-3.5" />
+                    Upload File
+                    <input
+                      type="file"
+                      accept=".txt,.vtt,.srt,.md,.docx,.pdf"
+                      onChange={handleTranscriptFile}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
               </div>
 
+              {editingTime && (
+                <form onSubmit={handleSaveTiming} className="p-3.5 rounded-xl bg-indigo-50/50 border border-indigo-200 flex flex-wrap items-end gap-3">
+                  {selectedMeeting.is_recurring && <div className="w-full text-[11px] text-indigo-700">This changes only this occurrence in the recurring schedule.</div>}
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">New Date &amp; Time (IST)</label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={editScheduledAt}
+                      onChange={(e) => setEditScheduledAt(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">Duration (min)</label>
+                    <input
+                      type="number"
+                      min="5"
+                      max="480"
+                      value={editDuration}
+                      onChange={(e) => setEditDuration(e.target.value)}
+                      className="w-24 px-3 py-1.5 rounded-xl border border-slate-200 text-xs bg-white"
+                    />
+                  </div>
+                  <button type="submit" className="px-3.5 py-1.5 rounded-full bg-slate-900 text-white text-xs font-medium">
+                    Save Time
+                  </button>
+                  <button type="button" onClick={() => setEditingTime(false)} className="px-3 py-1.5 rounded-full border border-slate-200 bg-white text-xs text-slate-600">
+                    Cancel
+                  </button>
+                </form>
+              )}
+
               {selectedMeeting.decisions?.length > 0 && (
-                <div className="p-3 rounded-xl bg-indigo-50/60 border border-indigo-100 space-y-1">
-                  <div className="text-[11px] font-semibold uppercase text-indigo-700">Recorded Decisions</div>
+                <div className="p-3 rounded-xl bg-teal-50/70 border border-teal-100 space-y-1">
+                  <div className="text-[11px] font-semibold uppercase text-teal-800">Key Decisions</div>
                   {selectedMeeting.decisions.map((d, i) => (
                     <div key={i} className="text-xs text-slate-800">&bull; {d}</div>
                   ))}
@@ -812,40 +1050,48 @@ export const MeetingsView: React.FC<{
 
               <form onSubmit={handleCaptureNotes} className="space-y-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Meeting Notes (Start lines with &ldquo;Decision:&rdquo; or &ldquo;Action:&rdquo; to auto-create tasks)
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    Meeting Notes
                   </label>
                   <textarea
-                    rows={4}
+                    rows={5}
                     value={rawNotes}
                     onChange={(e) => setRawNotes(e.target.value)}
-                    placeholder="Decision: Confirmed Friday release.&#10;Action: @Kabir Sharma to finalize tests by tomorrow."
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-indigo-400"
+                    placeholder="Write notes here. Prefix lines with Decision: or Action: to automatically create tasks."
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-indigo-400"
                   />
                 </div>
+
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Call Transcript (Optional)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={transcript}
-                    onChange={(e) => setTranscript(e.target.value)}
-                    placeholder="Paste transcript from Google Meet, Microsoft Teams, or Zoom..."
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-indigo-400"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTranscriptBox((v) => !v)}
+                    className="text-[11px] text-slate-500 hover:text-slate-800"
+                  >
+                    {showTranscriptBox ? 'Hide call transcript' : '+ Paste call transcript (optional)'}
+                  </button>
+                  {showTranscriptBox && (
+                    <textarea
+                      rows={3}
+                      value={transcript}
+                      onChange={(e) => setTranscript(e.target.value)}
+                      placeholder="Paste transcript from Google Meet or Microsoft Teams..."
+                      className="mt-2 w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-indigo-400"
+                    />
+                  )}
                 </div>
+
                 <button
                   type="submit"
                   className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium flex items-center gap-1.5"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  Save Notes &amp; Create Follow-Up Tasks
+                  Save Notes &amp; Create Tasks
                 </button>
               </form>
             </>
           ) : (
-            <p className="text-xs text-slate-500">Select a meeting on the left to capture notes or transcripts.</p>
+            <p className="text-xs text-slate-500">Select a meeting to view or add notes.</p>
           )}
         </div>
       </div>

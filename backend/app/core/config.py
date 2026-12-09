@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = str(DATA_DIR / "uploads")
     MAX_UPLOAD_MB: int = 25
 
+    # Meeting reminders: SMTP is optional; in-app notifications are always stored.
+    REMINDER_POLL_SECONDS: int = 30
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM_EMAIL: str = ""
+    SMTP_USE_TLS: bool = True
+    SENDGRID_API_KEY: str = ""
+
     @property
     def cors_origin_list(self) -> List[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]

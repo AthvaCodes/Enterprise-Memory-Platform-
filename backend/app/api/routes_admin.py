@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -19,11 +19,13 @@ from app.core.security import (
     require_min_role,
     require_roles,
 )
-from app.models.db_models import AuditLog, Department, IntegrationConnection, Meeting, User
+from app.models.db_models import AuditLog, Department, Document, IntegrationConnection, Meeting, User
 from app.schemas.api_schemas import IntegrationConfigUpdate, UpdateUserRoleRequest
 from app.services.integrations.adapters import get_adapter
 from app.services.meeting_processor import process_meeting_notes
 from app.services.rag_service import get_rag_service, index_employee
+from app.services.storage import delete_upload
+from app.services.data_cleanup import purge_derived_source_data
 
 router = APIRouter(tags=["Organization, Integrations & Security"])
 
@@ -261,3 +263,85 @@ def get_audit_logs(
         }
         for l in logs
     ]
+
+
+@router.get("/data-controls/retention-preview")
+def retention_preview(
+    older_than_days: int = 365,
+    admin_user: User = Depends(require_min_role("hr_admin")),
+    db: Session = Depends(get_db),
+):
+    if not 30 <= older_than_days <= 3650:
+        raise HTTPException(status_code=400, detail="Retention age must be between 30 and 3650 days.")
+    cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
+    docs = db.query(Document).filter(Document.created_at < cutoff).all()
+    meetings = db.query(Meeting).filter(
+        Meeting.created_at < cutoff,
+        ((Meeting.raw_notes != "") | (Meeting.transcript != "")),
+    ).all()
+    return {
+        "older_than_days": older_than_days,
+        "cutoff": cutoff.isoformat(),
+        "documents_to_delete": len(docs),
+        "meeting_notes_to_redact": len(meetings),
+        "document_titles": [item.title for item in docs[:50]],
+        "meeting_titles": [item.title for item in meetings[:50]],
+    }
+
+
+@router.post("/data-controls/apply-retention")
+def apply_retention_policy(
+    older_than_days: int,
+    admin_user: User = Depends(require_min_role("hr_admin")),
+    db: Session = Depends(get_db),
+):
+    """Delete old document records/files and redact old meeting notes, keeping schedules and tasks."""
+    if not 30 <= older_than_days <= 3650:
+        raise HTTPException(status_code=400, detail="Retention age must be between 30 and 3650 days.")
+    cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
+    documents = db.query(Document).filter(Document.created_at < cutoff).all()
+    meetings = db.query(Meeting).filter(
+        Meeting.created_at < cutoff,
+        ((Meeting.raw_notes != "") | (Meeting.transcript != "")),
+    ).all()
+    storage_paths = [item.storage_path for item in documents]
+    derived_cleanup = {"query_history_removed": 0, "reports_removed": 0}
+    for document in documents:
+        get_rag_service().delete_source(source_type="document", source_id=str(document.id))
+        result = purge_derived_source_data(db, "document", document.id)
+        for key, count in result.items():
+            derived_cleanup[key] += count
+        db.delete(document)
+    for meeting in meetings:
+        meeting.raw_notes = ""
+        meeting.transcript = ""
+        meeting.summary = ""
+        meeting.decisions_json = "[]"
+        meeting.action_items_json = "[]"
+        result = purge_derived_source_data(db, "meeting", meeting.id)
+        for key, count in result.items():
+            derived_cleanup[key] += count
+        get_rag_service().upsert_memory_item(
+            source_id=str(meeting.id), source_type="meeting", title=meeting.title,
+            text=f"Platform: {meeting.platform}. Agenda: {meeting.agenda}",
+            manager_domain="operations", sensitivity="internal", department_id=meeting.department_id,
+            extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
+        )
+    record_audit_log(
+        db, user_id=admin_user.id, user_email=admin_user.email,
+        action="retention_policy_applied", resource_type="data",
+        details={"older_than_days": older_than_days, "documents_deleted": len(documents), "meeting_notes_redacted": len(meetings), **derived_cleanup},
+    )
+    db.commit()
+    cleanup_errors = 0
+    for path in storage_paths:
+        try:
+            delete_upload(path)
+        except Exception:
+            cleanup_errors += 1
+    return {
+        "documents_deleted": len(documents),
+        "meeting_notes_redacted": len(meetings),
+        **derived_cleanup,
+        "file_cleanup_errors": cleanup_errors,
+    }

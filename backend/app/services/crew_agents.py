@@ -397,6 +397,37 @@ def draft_document_content(*, title: str, prompt: str, manager_domain: str, user
         raise RuntimeError("The configured AI provider could not generate this draft.") from exc
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _parse_natural_datetime(text: str, default_days: int = 0, default_hour: int = 10) -> datetime:
+    """Parse natural-language dates/times in IST (Asia/Kolkata, UTC+05:30)."""
+    lower = text.lower()
+    now_ist = datetime.now(IST)
+    base = now_ist
+    if "tomorrow" in lower:
+        base = now_ist + timedelta(days=1)
+    elif "next week" in lower:
+        base = now_ist + timedelta(days=7)
+    elif default_days > 0:
+        base = now_ist + timedelta(days=default_days)
+
+    time_match = re.search(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lower)
+    if time_match:
+        hour = int(time_match.group(1))
+        minute = int(time_match.group(2) or 0)
+        meridiem = time_match.group(3)
+        if meridiem == "pm" and hour < 12:
+            hour += 12
+        elif meridiem == "am" and hour == 12:
+            hour = 0
+        return base.replace(hour=hour, minute=minute, second=0, microsecond=0).astimezone(timezone.utc)
+
+    if "tomorrow" in lower or default_days > 0:
+        return base.replace(hour=default_hour, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    return (now_ist + timedelta(hours=2)).replace(minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
 def _maybe_execute_authorized_action(
     db: Session,
     *,
@@ -416,7 +447,7 @@ def _maybe_execute_authorized_action(
 
     # 1. Schedule a meeting / standup
     if any(verb in lower for verb in ("schedule", "book", "set up", "prepare")) and any(
-        noun in lower for noun in ("standup", "meeting", "meet", "sync", "review call")
+        noun in lower for noun in ("standup", "meeting", "meet", "sync", "call")
     ):
         if not caps.get("can_schedule_meetings", False):
             actions.append(
@@ -427,8 +458,7 @@ def _maybe_execute_authorized_action(
                 }
             )
         else:
-            when = datetime.now(timezone.utc) + timedelta(days=1 if "tomorrow" in lower else 0, hours=2)
-            when = when.replace(hour=10, minute=0, second=0, microsecond=0) if "tomorrow" in lower else when
+            when = _parse_natural_datetime(query, default_days=0, default_hour=10)
             open_tasks = [
                 task for task in db.query(Task)
                 .filter(Task.status.in_(["todo", "in_progress", "blocked"]))
@@ -438,7 +468,13 @@ def _maybe_execute_authorized_action(
             agenda_lines = ["1. Quick progress & blockers check"] + [
                 f"{idx + 2}. Review [{t.priority.upper()}] {t.title}" for idx, t in enumerate(open_tasks)
             ]
-            title = "Team Standup" if "standup" in lower else "Operations Sync Meeting"
+            topic_match = re.search(r"\b(?:about|for|on)\s+([a-z0-9\s\-&]{3,50}?)(?:\s+(?:tomorrow|today|at|next)\b|$)", query, flags=re.IGNORECASE)
+            if "standup" in lower:
+                title = "Team Standup"
+            elif topic_match:
+                title = f"{topic_match.group(1).strip().title()} Meeting"
+            else:
+                title = "Operations Sync Meeting"
             meeting = Meeting(
                 title=title,
                 agenda="\n".join(agenda_lines),
@@ -474,13 +510,14 @@ def _maybe_execute_authorized_action(
                 resource_id=str(meeting.id),
                 details={"manager": primary_manager, "title": meeting.title},
             )
+            local_when = meeting.scheduled_at.astimezone(IST).strftime("%b %d at %I:%M %p IST")
             actions.append(
                 {
                     "type": "meeting_scheduled",
                     "meeting_id": meeting.id,
                     "title": meeting.title,
                     "scheduled_at": meeting.scheduled_at.isoformat(),
-                    "detail": f"Scheduled '{meeting.title}' with {len(open_tasks)} agenda items from pending work.",
+                    "detail": f"Scheduled '{meeting.title}' for {local_when}.",
                 }
             )
 
@@ -550,25 +587,26 @@ def _maybe_execute_authorized_action(
             }
         )
 
-    # 3. Create task if explicitly asked ("create task ...", "assign task ...")
-    elif re.search(r"\b(create|add|new|assign)\s+(?:a\s+)?task\b", lower):
+    # 3. Schedule / Create task ("schedule task ...", "create task ...", "assign task ...", "remind me to ...")
+    elif re.search(r"\b(schedule|create|add|new|assign)\s+(?:a\s+)?task\b", lower) or re.search(r"\bremind\s+me\s+to\b", lower):
         if not caps.get("can_create_tasks", False):
             return [{"type": "permission_denied", "action": "create_task", "detail": "Your role cannot create tasks."}]
         if primary_manager not in caps.get("allowed_managers", []):
             return [{"type": "permission_denied", "action": "create_task", "detail": "Your role cannot create tasks for this manager domain."}]
         clean_title = re.sub(
-            r"^(create|add|new|assign)\s+(?:a\s+)?task\s+(?:(?:called|named)\s+)?",
+            r"^(?:schedule|create|add|new|assign)\s+(?:a\s+)?task\s*(?:(?:to|for|about|called|named)\s+)?|^remind\s+me\s+to\s+",
             "",
             query,
             flags=re.IGNORECASE,
         ).strip(" \t:-")
         if clean_title:
+            due_dt = _parse_natural_datetime(query, default_days=2, default_hour=17)
             task = Task(
                 title=clean_title[:200],
-                description=f"Created via Single-Box AI Command by {user.full_name}.",
+                description=f"Scheduled via MEMORY Assistant by {user.full_name}.",
                 status="todo",
                 priority="high" if "urgent" in lower or "high" in lower else "medium",
-                due_date=datetime.now(timezone.utc) + timedelta(days=2),
+                due_date=due_dt,
                 manager_domain=primary_manager,
                 owner_id=user.id,
                 created_by_id=user.id,
@@ -620,14 +658,12 @@ def _build_local_rag_synthesis(
 ) -> str:
     """Synthesize a clean, user-friendly response from company memory without exposing internal agents or scores."""
     lower = query.lower()
-    first_name = (user.full_name or "there").split()[0]
     sections: List[str] = []
 
     if actions_taken:
-        action_lines = [f"- {a['detail']}" for a in actions_taken]
-        sections.append("Here is what I just completed for you:\n" + "\n".join(action_lines))
-    else:
-        sections.append(f"Hi {first_name}, here is what I found for **\"{query}\"**:")
+        action_lines = [f"- {a['detail']}" for a in actions_taken if a.get("detail")]
+        if action_lines:
+            sections.append("## Completed\n" + "\n".join(action_lines))
 
     added_titles = set()
 
@@ -650,7 +686,13 @@ def _build_local_rag_synthesis(
             lines = []
             for t in pending_tasks:
                 due_str = f" — due {t.due_date.strftime('%b %d')}" if t.due_date else ""
-                lines.append(f"- **{t.title}** ({_friendly_status(t.status)}{due_str})")
+                priority = (t.priority or "medium").lower()
+                urgency = "URGENT · " if priority == "urgent" else "CRITICAL · " if priority == "critical" else ""
+                if not urgency and t.due_date and t.status != "done":
+                    due = t.due_date.replace(tzinfo=timezone.utc) if t.due_date.tzinfo is None else t.due_date.astimezone(timezone.utc)
+                    if due < datetime.now(timezone.utc):
+                        urgency = "OVERDUE · "
+                lines.append(f"- **{urgency}{t.title}** ({_friendly_status(t.status)}{due_str})")
                 added_titles.add(t.title)
             sections.append("#### Pending & Active Tasks\n" + "\n".join(lines))
 
@@ -690,11 +732,8 @@ def _build_local_rag_synthesis(
 
     if extra_insights:
         sections.append("#### Helpful Context\n" + "\n".join(extra_insights))
-    elif len(sections) == 1:
-        sections.append(
-            "I didn't find any matching items in your accessible workspace yet. "
-            "Try uploading a document, capturing meeting notes, or creating a task so I can keep track of it for you."
-        )
+    if not sections:
+        sections.append("No matching tasks, meetings, or documents were found in the records available to you.")
 
     return "\n\n".join(sections)
 
@@ -774,10 +813,13 @@ def execute_single_box_query(
                     f"User ({user.full_name}) asked:\n"
                     f"'{query}'\n\n"
                     f"Ground your answer ONLY in this internal company context:\n{context_blob}\n\n"
-                    "Write a warm, concise, user-friendly response in clean Markdown. "
+                    "Answer the user's actual question directly in concise, natural Markdown; skip greetings, filler, and generic claims. "
+                    "Use only facts supported by the supplied context or actions. If evidence is missing, say what is unknown instead of guessing. "
+                    "Use a short heading and bullets when they improve scanning, and tables only for direct comparisons. "
+                    "Mark genuinely urgent, critical, or overdue items with those exact words. Include a Mermaid flowchart only when a process or dependency is hard to explain in prose. "
                     "Do NOT mention internal AI agent names, Qdrant, RAG, vector scores, or technical clearance jargon."
                 ),
-                expected_output="Clean, user-friendly Markdown answer without technical RAG or agent jargon.",
+                expected_output="A direct, factual Markdown answer with useful structure and no filler or unsupported claims.",
                 agent=primary_agent,
             )
             crew = Crew(agents=crew_agents, tasks=[crew_task], process=Process.sequential, verbose=False)

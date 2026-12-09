@@ -133,6 +133,7 @@ export interface DocumentItem {
   content_text?: string;
   review_due_date: string | null;
   uploaded_by_name: string;
+  uploaded_by_id?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -145,6 +146,7 @@ export interface ReportItem {
   content_markdown: string;
   generated_by_agent: string;
   created_at: string;
+  sources?: Array<{ type: 'task' | 'meeting' | 'document'; id: number; title: string }>;
 }
 
 export interface IntegrationItem {

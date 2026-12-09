@@ -33,6 +33,8 @@ Copy-Item .env.example .env  # then edit .env if using a hosted AI provider
 ```
 SQLite and embedded Qdrant are the free local defaults. For hosted generation, set `LLM_PROVIDER=openai` with `OPENAI_API_KEY`, or `LLM_PROVIDER=gemini` with `GEMINI_API_KEY` in `backend/.env`. Ollama works with `LLM_PROVIDER=ollama` and a locally running Ollama server. Retrieval and deterministic local responses need no provider key. Replace `SECRET_KEY` with a strong random value before deployment. Qdrant Cloud is optional; configure its URL/key only for remote mode.
 
+For hosted use, set `DATABASE_URL` to PostgreSQL and configure Qdrant Cloud with `QDRANT_MODE=remote`, `QDRANT_URL`, and `QDRANT_API_KEY`. Uploaded originals use local filesystem storage; on hosts with ephemeral filesystems, configure a persistent disk or uploaded files can be lost on redeploy. Use `SENDGRID_API_KEY` plus `SMTP_FROM_EMAIL` for email alerts over HTTPS, or configure SMTP. Meeting reminders are stored in the notification inbox and can also be dispatched from a scheduled job with `python -m app.services.reminder_job`. See [Render deployment notes](deploy/render/README.md) for required environment values and plan limitations.
+
 ### 2. Frontend (React + Vite + Tailwind)
 ```powershell
 cd frontend

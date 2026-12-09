@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -31,8 +32,24 @@ from app.schemas.api_schemas import (
 from app.services.document_service import extract_text_from_bytes
 from app.services.meeting_processor import process_meeting_notes
 from app.services.rag_service import get_rag_service
+from app.services.data_cleanup import purge_derived_source_data
 
 router = APIRouter(tags=["Operations, Tasks & Meetings"])
+
+
+def _recurrence_occurrences(start: datetime, frequency: str, count: int = 12) -> list[datetime]:
+    occurrences = [start]
+    for _ in range(1, count):
+        previous = occurrences[-1]
+        if frequency == "FREQ=WEEKLY":
+            occurrences.append(previous + timedelta(weeks=1))
+        elif frequency == "FREQ=MONTHLY":
+            month_index = start.month - 1 + len(occurrences)
+            year = start.year + month_index // 12
+            month = month_index % 12 + 1
+            day = min(start.day, monthrange(year, month)[1])
+            occurrences.append(start.replace(year=year, month=month, day=day))
+    return occurrences
 
 
 def _task_to_dict(t: Task, users_by_id: dict) -> dict:
@@ -59,11 +76,19 @@ def _task_to_dict(t: Task, users_by_id: dict) -> dict:
 
 def _meeting_to_dict(m: Meeting, users_by_id: dict) -> dict:
     org = users_by_id.get(m.organizer_id)
+    # SQLite drops timezone metadata from DateTime(timezone=True) values. All
+    # meeting timestamps are stored as UTC, so mark naive values as UTC before
+    # returning them; browsers can then convert them to IST correctly.
+    scheduled_at = m.scheduled_at
+    if scheduled_at.tzinfo is None:
+        scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
+    else:
+        scheduled_at = scheduled_at.astimezone(timezone.utc)
     return {
         "id": m.id,
         "title": m.title,
         "agenda": m.agenda,
-        "scheduled_at": m.scheduled_at.isoformat(),
+        "scheduled_at": scheduled_at.isoformat(),
         "duration_minutes": m.duration_minutes,
         "is_recurring": m.is_recurring,
         "recurrence_rule": m.recurrence_rule,
@@ -442,6 +467,8 @@ def create_meeting(
         raise HTTPException(status_code=403, detail="You can only schedule meetings in your department.")
     if payload.duration_minutes < 1 or payload.duration_minutes > 600:
         raise HTTPException(status_code=400, detail="Meeting duration must be between 1 and 600 minutes.")
+    if payload.is_recurring and payload.recurrence_rule not in {"FREQ=WEEKLY", "FREQ=MONTHLY"}:
+        raise HTTPException(status_code=400, detail="Recurring meetings must repeat weekly or monthly.")
     if payload.department_id is not None and not db.query(Department).filter(Department.id == payload.department_id).first():
         raise HTTPException(status_code=400, detail="Department not found.")
     participants = payload.participants or [current_user.full_name]
@@ -455,10 +482,12 @@ def create_meeting(
         if invalid_names:
             raise HTTPException(status_code=403, detail="Meeting participants must be active members of your department.")
 
-    meeting = Meeting(
+    scheduled_at = payload.scheduled_at or (datetime.now(timezone.utc) + timedelta(hours=2))
+    recurrence_times = _recurrence_occurrences(scheduled_at, payload.recurrence_rule) if payload.is_recurring else [scheduled_at]
+    meetings = [Meeting(
         title=payload.title.strip(),
         agenda=payload.agenda.strip(),
-        scheduled_at=payload.scheduled_at or (datetime.now(timezone.utc) + timedelta(hours=2)),
+        scheduled_at=occurrence,
         duration_minutes=payload.duration_minutes,
         is_recurring=payload.is_recurring,
         recurrence_rule=payload.recurrence_rule,
@@ -468,21 +497,24 @@ def create_meeting(
         participants_json=json.dumps(participants),
         organizer_id=current_user.id,
         department_id=payload.department_id or current_user.department_id,
-    )
-    db.add(meeting)
+    ) for occurrence in recurrence_times]
+    db.add_all(meetings)
     db.commit()
+    meeting = meetings[0]
     db.refresh(meeting)
 
-    get_rag_service().upsert_memory_item(
-        source_id=str(meeting.id),
-        source_type="meeting",
-        title=meeting.title,
-        text=f"Platform: {meeting.platform}. Agenda: {meeting.agenda}",
-        manager_domain="operations",
-        sensitivity="internal",
-        department_id=meeting.department_id,
-        extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
-    )
+    rag = get_rag_service()
+    for occurrence in meetings:
+        rag.upsert_memory_item(
+            source_id=str(occurrence.id),
+            source_type="meeting",
+            title=occurrence.title,
+            text=f"Platform: {occurrence.platform}. Agenda: {occurrence.agenda}",
+            manager_domain="operations",
+            sensitivity="internal",
+            department_id=occurrence.department_id,
+            extra_metadata={"organizer_id": occurrence.organizer_id, "participants": occurrence.participants_json},
+        )
     record_audit_log(
         db,
         user_id=current_user.id,
@@ -490,7 +522,7 @@ def create_meeting(
         action="meeting_scheduled",
         resource_type="meeting",
         resource_id=str(meeting.id),
-        details={"title": meeting.title, "platform": meeting.platform},
+        details={"title": meeting.title, "platform": meeting.platform, "occurrences_created": len(meetings)},
     )
     users_by_id = {u.id: u for u in db.query(User).all()}
     return _meeting_to_dict(meeting, users_by_id)
@@ -541,6 +573,80 @@ def update_meeting(
         resource_id=str(meeting.id),
         details={"status": meeting.status},
     )
+    users_by_id = {u.id: u for u in db.query(User).all()}
+    return _meeting_to_dict(meeting, users_by_id)
+
+
+@router.delete("/meetings/{meeting_id}")
+def delete_meeting(
+    meeting_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if not can_access_meeting(current_user, meeting):
+        raise HTTPException(status_code=403, detail="You cannot access this meeting.")
+    caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
+    if not caps.get("can_schedule_meetings", False):
+        raise HTTPException(status_code=403, detail="Your role cannot delete meetings.")
+
+    # Detach any tasks linked to this meeting before deleting
+    db.query(Task).filter(Task.source_meeting_id == meeting.id).update({"source_meeting_id": None})
+    title = meeting.title
+    derived_cleanup = purge_derived_source_data(db, "meeting", meeting.id)
+    db.delete(meeting)
+    db.commit()
+
+    get_rag_service().delete_source(source_type="meeting", source_id=str(meeting_id))
+    record_audit_log(
+        db,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        action="meeting_deleted",
+        resource_type="meeting",
+        resource_id=str(meeting_id),
+        details={"title": title, **derived_cleanup},
+    )
+    return {"deleted": True, "id": meeting_id}
+
+
+@router.delete("/meetings/{meeting_id}/notes")
+def delete_meeting_notes(
+    meeting_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Redact transcript and notes while retaining the meeting schedule and linked follow-up tasks."""
+    meeting = db.query(Meeting).filter(Meeting.id == meeting_id).first()
+    if not meeting:
+        raise HTTPException(status_code=404, detail="Meeting not found")
+    if not can_access_meeting(current_user, meeting):
+        raise HTTPException(status_code=403, detail="You cannot access this meeting.")
+    caps = ROLE_CAPABILITIES.get(current_user.role, ROLE_CAPABILITIES["employee"])
+    if not caps.get("can_schedule_meetings", False):
+        raise HTTPException(status_code=403, detail="Your role cannot redact meeting records.")
+
+    meeting.raw_notes = ""
+    meeting.transcript = ""
+    meeting.summary = ""
+    meeting.decisions_json = "[]"
+    meeting.action_items_json = "[]"
+    derived_cleanup = purge_derived_source_data(db, "meeting", meeting.id)
+    db.commit()
+    get_rag_service().upsert_memory_item(
+        source_id=str(meeting.id), source_type="meeting", title=meeting.title,
+        text=f"Platform: {meeting.platform}. Agenda: {meeting.agenda}",
+        manager_domain="operations", sensitivity="internal", department_id=meeting.department_id,
+        extra_metadata={"organizer_id": meeting.organizer_id, "participants": meeting.participants_json},
+    )
+    record_audit_log(
+        db, user_id=current_user.id, user_email=current_user.email,
+        action="meeting_notes_redacted", resource_type="meeting", resource_id=str(meeting.id),
+        details={"transcript_and_notes_removed": True, **derived_cleanup},
+    )
+    db.commit()
     users_by_id = {u.id: u for u in db.query(User).all()}
     return _meeting_to_dict(meeting, users_by_id)
 

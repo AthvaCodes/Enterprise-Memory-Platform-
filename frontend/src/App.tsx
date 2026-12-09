@@ -6,7 +6,6 @@ import {
   Calendar,
   FolderLock,
   BarChart3,
-  Users,
   Plug,
   ShieldCheck,
   LogOut,
@@ -26,12 +25,12 @@ import {
 } from './types';
 import { LoginScreen } from './components/LoginScreen';
 import { CommandCenter } from './components/CommandCenter';
+import { NotificationCenter } from './components/NotificationCenter';
 import { DailyOperationsView, MeetingsView, TasksView } from './components/OperationsViews';
 import {
   AuditView,
   DocumentsView,
   IntegrationsView,
-  OrgView,
   ReportsView,
 } from './components/KnowledgeAndAdminViews';
 
@@ -42,7 +41,6 @@ type TabKey =
   | 'meetings'
   | 'documents'
   | 'reports'
-  | 'org'
   | 'integrations'
   | 'audit';
 
@@ -54,23 +52,23 @@ export default function App() {
 
   const [latestResponse, setLatestResponse] = useState<AIQueryResponse | null>(null);
   const [isQuerying, setIsQuerying] = useState(false);
-  const [queryError, setQueryError] = useState<string | null>(null);
   const [queryHistory, setQueryHistory] = useState<any[]>([]);
-  const [vectorStats, setVectorStats] = useState<any>(null);
 
   const [dailyData, setDailyData] = useState<any>(null);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [members, setMembers] = useState<User[]>([]);
   const [meetings, setMeetings] = useState<MeetingItem[]>([]);
+  const [requestedMeetingId, setRequestedMeetingId] = useState<number | null>(null);
+  const [requestedTaskId, setRequestedTaskId] = useState<number | null>(null);
+  const [requestedDocumentId, setRequestedDocumentId] = useState<number | null>(null);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [reports, setReports] = useState<ReportItem[]>([]);
-  const [orgData, setOrgData] = useState<{ departments: any[]; members: User[] } | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
 
   const loadWorkspaceData = useCallback(async (loggedUser: User) => {
-    const [hist, vstats, daily, tks, mtgs, docs, reps, org, ints] = await Promise.all([
+    const [hist, daily, tks, mtgs, docs, reps, org, ints] = await Promise.all([
       api.aiHistory(),
-      api.vectorStats(),
       api.dailyOperations(),
       api.listTasks(),
       api.listMeetings(),
@@ -80,13 +78,15 @@ export default function App() {
       api.listIntegrations(),
     ]);
     setQueryHistory(hist);
-    setVectorStats(vstats);
+    if (hist.length > 0) {
+      setLatestResponse((prev) => prev ?? hist[0]);
+    }
     setDailyData(daily);
     setTasks(tks);
+    setMembers(org.members || []);
     setMeetings(mtgs);
     setDocuments(docs);
     setReports(reps);
-    setOrgData(org);
     setIntegrations(ints);
 
     if (loggedUser.capabilities.can_view_audit_logs) {
@@ -132,18 +132,11 @@ export default function App() {
   const handleAIQuery = async (query: string, executeActions = true) => {
     if (!user) return;
     setIsQuerying(true);
-    setQueryError(null);
     setActiveTab('command');
     try {
       const res = await api.aiQuery(query, executeActions);
       setLatestResponse(res);
-      try {
-        await loadWorkspaceData(user);
-      } catch (error) {
-        setQueryError(`The answer was generated, but workspace refresh failed: ${error instanceof Error ? error.message : 'unknown error'}`);
-      }
-    } catch (error) {
-      setQueryError(error instanceof Error ? error.message : 'MEMORY could not complete that request.');
+      await loadWorkspaceData(user);
     } finally {
       setIsQuerying(false);
     }
@@ -168,7 +161,6 @@ export default function App() {
     { key: 'meetings', label: 'Meetings & Notes', icon: <Calendar className="w-4 h-4" /> },
     { key: 'documents', label: 'Company Memory', icon: <FolderLock className="w-4 h-4" /> },
     { key: 'reports', label: 'Reports', icon: <BarChart3 className="w-4 h-4" /> },
-    { key: 'org', label: 'Organization', icon: <Users className="w-4 h-4" /> },
     { key: 'integrations', label: 'Integrations', icon: <Plug className="w-4 h-4" /> },
     {
       key: 'audit',
@@ -184,7 +176,6 @@ export default function App() {
       {leftOpen && (
         <aside className="w-64 shrink-0 bg-white border-r border-slate-200/80 flex flex-col justify-between sticky top-0 h-screen">
           <div className="p-4 overflow-y-auto space-y-6">
-            {/* Brand */}
             <div className="flex items-center gap-2.5 px-2 pt-1">
               <div className="w-8 h-8 rounded-xl bg-slate-900 text-white flex items-center justify-center">
                 <Layers className="w-4 h-4" />
@@ -195,7 +186,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* User Hierarchy Card */}
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
               <div className="flex items-center justify-between gap-2 mb-1">
                 <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">
@@ -206,7 +196,6 @@ export default function App() {
               <div className="text-[11px] text-slate-500 truncate">{user.job_title}</div>
             </div>
 
-            {/* Primary Navigation */}
             <nav className="space-y-1">
               {navItems
                 .filter((i) => !i.hidden)
@@ -233,7 +222,7 @@ export default function App() {
               className="w-full py-2 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center justify-center gap-2 transition"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Switch Role / Sign Out
+              Sign Out
             </button>
           </div>
         </aside>
@@ -258,6 +247,7 @@ export default function App() {
           <span className="text-xs text-slate-400">
             {user.full_name} &bull; {user.role_label}
           </span>
+          <NotificationCenter onOpenMeeting={(id) => { setRequestedMeetingId(id); setActiveTab('meetings'); }} />
         </header>
 
         <main className="flex-1 p-6 md:p-8 max-w-6xl w-full mx-auto">
@@ -267,8 +257,9 @@ export default function App() {
               latestResponse={latestResponse}
               recentQueries={queryHistory}
               isQuerying={isQuerying}
-              queryError={queryError}
               onSubmitQuery={handleAIQuery}
+              onSelectHistory={(item) => setLatestResponse(item)}
+              onNavigateTab={(tab) => setActiveTab(tab)}
             />
           )}
           {activeTab === 'daily' && (
@@ -279,26 +270,25 @@ export default function App() {
             />
           )}
           {activeTab === 'tasks' && (
-            <TasksView tasks={tasks} user={user} members={orgData?.members || []} onRefresh={() => loadWorkspaceData(user)} />
+            <TasksView tasks={tasks} user={user} members={members} requestedTaskId={requestedTaskId} onRefresh={() => loadWorkspaceData(user)} />
           )}
           {activeTab === 'meetings' && (
-            <MeetingsView user={user} members={orgData?.members || []} meetings={meetings} onRefresh={() => loadWorkspaceData(user)} />
+            <MeetingsView user={user} members={members} meetings={meetings} requestedMeetingId={requestedMeetingId} onOpenTask={(id) => { setRequestedTaskId(id); setActiveTab('tasks'); }} onRefresh={() => loadWorkspaceData(user)} />
           )}
           {activeTab === 'documents' && (
-            <DocumentsView user={user} documents={documents} onRefresh={() => loadWorkspaceData(user)} />
+            <DocumentsView user={user} documents={documents} requestedDocumentId={requestedDocumentId} onRefresh={() => loadWorkspaceData(user)} />
           )}
           {activeTab === 'reports' && (
-            <ReportsView user={user} reports={reports} onRefresh={() => loadWorkspaceData(user)} />
-          )}
-          {activeTab === 'org' && (
-            <OrgView user={user} orgData={orgData} onRefresh={() => loadWorkspaceData(user)} />
+            <ReportsView user={user} reports={reports} onRefresh={() => loadWorkspaceData(user)} onOpenSource={(source) => {
+              if (source.type === 'task') { setRequestedTaskId(source.id); setActiveTab('tasks'); }
+              else if (source.type === 'meeting') { setRequestedMeetingId(source.id); setActiveTab('meetings'); }
+              else { setRequestedDocumentId(source.id); setActiveTab('documents'); }
+            }} />
           )}
           {activeTab === 'integrations' && (
             <IntegrationsView integrations={integrations} onRefresh={() => loadWorkspaceData(user)} />
           )}
-          {activeTab === 'audit' && (
-            <AuditView logs={auditLogs} vectorStats={vectorStats} />
-          )}
+          {activeTab === 'audit' && <AuditView logs={auditLogs} onRefresh={() => loadWorkspaceData(user)} />}
         </main>
       </div>
     </div>

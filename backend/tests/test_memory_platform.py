@@ -21,6 +21,7 @@ os.environ["MEMORY_SECRET_KEY"] = "test-only-super-secret-key-at-least-32-chars"
 os.environ["LLM_PROVIDER"] = "local"
 os.environ["OPENAI_API_KEY"] = ""
 os.environ["GEMINI_API_KEY"] = ""
+os.environ["RATE_LIMIT_PER_MINUTE"] = "1000"
 
 from app.main import app  # noqa: E402
 from app.services import rag_service  # noqa: E402
@@ -327,10 +328,144 @@ def test_meeting_schedule_fields_and_cancel_workflow(client: TestClient):
     meeting = scheduled.json()
     assert meeting["is_recurring"] is True
     assert meeting["participants"] == ["Kabir Sharma"]
+    occurrences = client.get("/api/v1/meetings", headers=headers).json()
+    assert sum(item["title"] == "Phase 2 recurring review" for item in occurrences) == 12
 
     cancelled = client.patch(f"/api/v1/meetings/{meeting['id']}", json={"status": "cancelled"}, headers=headers)
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("email", "can_schedule", "can_generate_reports", "can_view_audit"),
+    [
+        ("employee@memory.ai", False, False, False),
+        ("lead@memory.ai", True, True, False),
+        ("tech.manager@memory.ai", True, True, False),
+        ("hr@memory.ai", True, True, True),
+        ("ceo@memory.ai", True, True, True),
+    ],
+)
+def test_role_capability_api_matrix(client: TestClient, email: str, can_schedule: bool, can_generate_reports: bool, can_view_audit: bool):
+    from app.core.database import SessionLocal
+    from app.models.db_models import Meeting, Task
+
+    token = _login(client, email)["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    schedule = client.post("/api/v1/meetings", json={"title": f"RBAC check {email}"}, headers=headers)
+    assert schedule.status_code == (201 if can_schedule else 403), schedule.text
+
+    report = client.post("/api/v1/reports/generate", json={"report_type": "weekly"}, headers=headers)
+    assert report.status_code == (201 if can_generate_reports else 403), report.text
+
+    audit = client.get("/api/v1/audit-logs", headers=headers)
+    assert audit.status_code == (200 if can_view_audit else 403)
+
+    with SessionLocal() as db:
+        hr_task = db.query(Task).filter(Task.title.like("Collect pending PAN%")).first()
+        exec_meeting = db.query(Meeting).filter(Meeting.title == "Tomorrow's Operations & HR Sync").first()
+        assert hr_task and exec_meeting
+        hr_task_id, exec_meeting_id = hr_task.id, exec_meeting.id
+    visible_task_ids = {item["id"] for item in client.get("/api/v1/tasks", headers=headers).json()}
+    visible_meeting_ids = {item["id"] for item in client.get("/api/v1/meetings", headers=headers).json()}
+    expected_hr_scope = email in {"hr@memory.ai", "ceo@memory.ai"}
+    expected_exec_scope = email in {"hr@memory.ai", "ceo@memory.ai"}
+    assert (hr_task_id in visible_task_ids) is expected_hr_scope
+    assert (exec_meeting_id in visible_meeting_ids) is expected_exec_scope
+
+    retention = client.get("/api/v1/data-controls/retention-preview?older_than_days=365", headers=headers)
+    assert retention.status_code == (200 if can_view_audit else 403)
+
+
+def test_restricted_document_and_notification_records_are_user_scoped(client: TestClient):
+    from app.core.database import SessionLocal
+    from app.models.db_models import Document, User, UserNotification
+
+    with SessionLocal() as db:
+        restricted = db.query(Document).filter(Document.title == "Restricted Executive Board Strategy & Compensation Memo").first()
+        ceo = db.query(User).filter(User.email == "ceo@memory.ai").first()
+        employee = db.query(User).filter(User.email == "employee@memory.ai").first()
+        assert restricted and ceo and employee
+        restricted_id = restricted.id
+        notice = UserNotification(user_id=ceo.id, title="Private reminder", body="CEO-only")
+        db.add(notice)
+        db.commit()
+        notice_id = notice.id
+
+    ceo_token = _login(client, "ceo@memory.ai")["access_token"]
+    employee_token = _login(client, "employee@memory.ai")["access_token"]
+    ceo_headers = {"Authorization": f"Bearer {ceo_token}"}
+    employee_headers = {"Authorization": f"Bearer {employee_token}"}
+    assert client.get(f"/api/v1/documents/{restricted_id}", headers=ceo_headers).status_code == 200
+    assert client.get(f"/api/v1/documents/{restricted_id}", headers=employee_headers).status_code == 403
+    assert any(n["id"] == notice_id for n in client.get("/api/v1/notifications", headers=ceo_headers).json())
+    assert all(n["id"] != notice_id for n in client.get("/api/v1/notifications", headers=employee_headers).json())
+    assert client.delete(f"/api/v1/notifications/{notice_id}", headers=employee_headers).status_code == 404
+
+
+def test_report_links_only_accessible_source_records(client: TestClient):
+    ceo_token = _login(client, "ceo@memory.ai")["access_token"]
+    headers = {"Authorization": f"Bearer {ceo_token}"}
+    generated = client.post("/api/v1/reports/generate", json={"report_type": "weekly"}, headers=headers)
+    assert generated.status_code == 201, generated.text
+    assert isinstance(generated.json().get("sources"), list)
+    listing = client.get("/api/v1/reports", headers=headers)
+    saved = next(report for report in listing.json() if report["id"] == generated.json()["id"])
+    assert saved["sources"] == generated.json()["sources"]
+
+
+def test_reminder_dispatch_is_persistent_and_idempotent(client: TestClient):
+    from app.core.database import SessionLocal
+    from app.models.db_models import Meeting, UserNotification
+    from app.services.meeting_reminders import dispatch_due_reminders
+
+    token = _login(client, "tech.manager@memory.ai")["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    scheduled = client.post("/api/v1/meetings", json={"title": "Reminder delivery check"}, headers=headers)
+    assert scheduled.status_code == 201, scheduled.text
+    meeting_id = scheduled.json()["id"]
+    with SessionLocal() as db:
+        meeting = db.query(Meeting).filter_by(id=meeting_id).first()
+        meeting.scheduled_at = datetime.now(timezone.utc) + timedelta(minutes=4)
+        db.commit()
+
+    dispatch_due_reminders()
+    dispatch_due_reminders()
+    with SessionLocal() as db:
+        reminders = db.query(UserNotification).filter_by(meeting_id=meeting_id, kind="meeting_reminder").all()
+        assert len(reminders) >= 1
+        assert len({(item.user_id, item.kind) for item in reminders}) == len(reminders)
+
+
+def test_document_delete_and_meeting_notes_redaction_controls(client: TestClient):
+    hr_token = _login(client, "hr@memory.ai")["access_token"]
+    headers = {"Authorization": f"Bearer {hr_token}"}
+    upload = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("retention_check.txt", b"Delete this sample retention record.", "text/plain")},
+        data={"title": "Retention control sample", "manager_domain": "hr", "sensitivity": "internal"},
+        headers=headers,
+    )
+    assert upload.status_code == 201, upload.text
+    doc_id = upload.json()["id"]
+    deleted = client.delete(f"/api/v1/documents/{doc_id}", headers=headers)
+    assert deleted.status_code == 200, deleted.text
+    assert client.get(f"/api/v1/documents/{doc_id}", headers=headers).status_code == 404
+
+    meeting = client.post("/api/v1/meetings", json={"title": "Redaction control sample"}, headers=headers)
+    assert meeting.status_code == 201
+    meeting_id = meeting.json()["id"]
+    captured = client.post(
+        f"/api/v1/meetings/{meeting_id}/capture-notes",
+        json={"raw_notes": "Private transcript text", "transcript": "Sensitive call content", "auto_create_tasks": False},
+        headers=headers,
+    )
+    assert captured.status_code == 200
+    redacted = client.delete(f"/api/v1/meetings/{meeting_id}/notes", headers=headers)
+    assert redacted.status_code == 200, redacted.text
+    assert redacted.json()["raw_notes"] == ""
+    assert redacted.json()["transcript"] == ""
 
 
 def test_company_memory_indexes_people_reports_and_document_drafts(client: TestClient):
@@ -410,7 +545,9 @@ def test_ai_create_task_and_schedule_meeting_persist_to_workspace_lists(client: 
     )
     assert meeting_response.status_code == 200, meeting_response.text
     assert any(action["type"] == "meeting_scheduled" for action in meeting_response.json()["actions_taken"])
-    assert any(meeting["title"] == "Operations Sync Meeting" for meeting in client.get("/api/v1/meetings", headers=headers).json())
+    meetings_response = client.get("/api/v1/meetings", headers=headers)
+    assert meetings_response.status_code == 200, meetings_response.text
+    assert any(meeting["title"] == "Operations Sync Meeting" for meeting in meetings_response.json())
 
 
 def test_qdrant_remote_credentials_are_trimmed(monkeypatch):

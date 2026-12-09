@@ -82,6 +82,13 @@ export const api = {
     request<any>('/meetings', { method: 'POST', body: JSON.stringify(body) }),
   updateMeeting: (id: number, body: Record<string, unknown>) =>
     request<any>(`/meetings/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteMeeting: (id: number) =>
+    request<any>(`/meetings/${id}`, { method: 'DELETE' }),
+  redactMeetingNotes: (id: number) => request<any>(`/meetings/${id}/notes`, { method: 'DELETE' }),
+  listNotifications: () => request<any[]>('/notifications'),
+  markAllNotificationsRead: () => request<any>('/notifications/read-all', { method: 'POST' }),
+  markNotificationRead: (id: number) => request<any>(`/notifications/${id}/read`, { method: 'PATCH' }),
+  deleteNotification: (id: number) => request<any>(`/notifications/${id}`, { method: 'DELETE' }),
   captureMeetingNotes: (id: number, body: { raw_notes: string; transcript: string; auto_create_tasks: boolean }) =>
     request<any>(`/meetings/${id}/capture-notes`, { method: 'POST', body: JSON.stringify(body) }),
   uploadMeetingTranscript: (id: number, file: File) => {
@@ -92,6 +99,7 @@ export const api = {
 
   listDocuments: (search?: string) => request<any[]>(search ? `/documents?search=${encodeURIComponent(search)}` : '/documents'),
   getDocument: (id: number) => request<any>(`/documents/${id}`),
+  deleteDocument: (id: number) => request<any>(`/documents/${id}`, { method: 'DELETE' }),
   documentVersions: (id: number) => request<any[]>(`/documents/${id}/versions`),
   uploadDocument: (formData: FormData) =>
     request<any>('/documents/upload', { method: 'POST', body: formData }),
@@ -114,4 +122,6 @@ export const api = {
     }),
 
   auditLogs: () => request<any[]>('/audit-logs'),
+  retentionPreview: (days: number) => request<any>(`/data-controls/retention-preview?older_than_days=${days}`),
+  applyRetention: (days: number) => request<any>(`/data-controls/apply-retention?older_than_days=${days}`, { method: 'POST' }),
 };
